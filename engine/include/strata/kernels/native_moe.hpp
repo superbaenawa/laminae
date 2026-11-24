@@ -29,6 +29,18 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 /// moe_hit_add (parts += hit) gave, without the zero fill and the add launch.
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
                                    int64_t n_embd, int64_t k, int n_tok, void* stream);
+/// STRATA_COMBINE_CPU: the same combine reading each part where the window left it - the GPU's rows (those listed in
+/// dst[0, *count), entry index = token * 10 + rank) from `hit`, the CPU's from the mapped buffer `cpu` - with no
+/// copy_rows_from_mapped and no moe_hit_add before it.  Bitwise what those two launches produced.
+/// `wait_flag` non-null (STRATA_WAIT_FUSE): the kernel also waits for *wait_flag >= wait_value before it reads the
+/// mapped rows, replacing the wait_flag_ge launch; a token that routes no CPU row never reads the flag.
+/// `shared_gate` non-null: as native_moe_combine_multi_hits_gated, the row scaled by sigmoid(shared_gate[t]) here.
+bool native_moe_combine_cpu_supported(const float* cpu, const float* hit, const float* shared, const float* output,
+                                      int64_t n_embd, int64_t k, int n_tok);
+void native_moe_combine_multi_cpu(const float* cpu, const float* hit, const int32_t* hit_rows, const int32_t* count,
+                                  const float* weights, const float* shared, const float* shared_gate, float* output,
+                                  int64_t n_embd, int n_tok, void* stream, const uint32_t* wait_flag,
+                                  uint32_t wait_value);
 /// S26 STRATA_LFUSE: the same with `shared` unscaled and shared_gate[t] the shared expert's raw gate logit: the
 /// row is scaled by sigmoid(shared_gate[t]) here, bitwise what shared_expert_multi's sigmoid + scale gave.
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,

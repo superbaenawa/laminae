@@ -320,6 +320,20 @@ inline bool route_window_on() {
 // STRATA_ROUTE_PUBLISH (opt-in, bitwise): the batched top-10 and the CPU experts' doorbell publish in ONE launch
 // (route_publish_res) instead of two, so the ring the pool spins on is rung a launch earlier.  1 = the window's rows
 // on any miss, as doorbell_publish_res does; 2 = only the rows of the tokens that route a non-resident expert.
+// STRATA_COMBINE_CPU (opt-in, bitwise): with CPU experts, the combine reads the CPU rows from the mapped buffer and
+// the GPU's from hit_out, so copy_rows_from_mapped and moe_hit_add do not run at all (two launches a layer-group).
+// STRATA_WAIT_FUSE: and the wait_flag_ge spin folded into it (a third).  WAIT_FUSE is OFF by default on purpose -
+// #12 measured the upstream rows-wait (copy_rows_from_mapped_after, STRATA_FUSE_WAIT) as a loss on this kind of
+// machine, every polling block reading the flag over PCIe; the fused combine polls from fewer blocks and only for a
+// token that has a CPU row, but it is the same family and has to be measured on its own.
+inline bool g_combine_cpu() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_COMBINE_CPU"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+inline bool g_wait_fuse_combine() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_WAIT_FUSE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 inline int g_route_publish() {
     static const int mode = [] { const char* v = std::getenv("STRATA_ROUTE_PUBLISH"); return v == nullptr ? 0 : std::atoi(v); }();
     return mode;
@@ -1542,6 +1556,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
 #endif
+    // STRATA_COMBINE_CPU: where the CPU-row combine applies.  sg_gated_ (STRATA_LFUSE) is excluded - that path is
+    // off here and the gated combine keeps its own kernel.
+    auto cfuse_on = [&](int n) {
+        return g_combine_cpu() && !ar_on() && !device_plan_ && !dev_hits && !remote_opt_ && !prof_on_ && K == 10 &&
+               native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 && m_bal_ == nullptr &&
+               strata::kernels::cpu::expert_layout().native && (N & 3) == 0;
+    };
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -2853,6 +2874,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
+        bool cpu_in_combine = false;   // STRATA_COMBINE_CPU: the combine reads the mapped CPU rows itself
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -2939,6 +2961,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
+            } else if (cfuse_on(n)) {
+                // the CPU's share stays in the mapped rows: the combine below reads it (and with STRATA_WAIT_FUSE
+                // waits for it), so there is no copy and no hit add
+                if (!g_wait_fuse_combine()) wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 23, grp);
             } else {
                 const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
                 if (!fuse_rows) {
@@ -2960,18 +2987,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            cpu_in_combine = cfuse_on(n) && !sg_gated_[grp] &&
+                             native_moe_combine_cpu_supported(m_ymiss_ + (size_t) tb * K * N, hit_out, shared_ + tb * N,
+                                                              bo_ + tb * N, N, K, n);
+            hits_in_combine = !cpu_in_combine && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
-            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy, 2 = read by the combine, 3 = and its wait), hits in combine=%ld", (long) (cpu_in_combine ? (g_wait_fuse_combine() ? 3 : 2) : (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr)), (long) hits_in_combine);
+            if (!cpu_in_combine && !hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
         if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
-        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 multi+cpu rows)", (long) (cpu_in_combine ? 4 : sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        if (cpu_in_combine) {
+            try {
+                native_moe_combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                             shared_ + tb * N, nullptr, bo_ + tb * N, N, n, cs,
+                                             g_wait_fuse_combine() ? m_flag_ : nullptr, ring);
+            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+        } else
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
