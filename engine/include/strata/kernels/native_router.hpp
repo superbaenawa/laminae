@@ -16,6 +16,13 @@ bool native_router_enabled();
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+/// STRATA_ROUTE_PUBLISH: native_router_top10_multi's rows and then doorbell_publish_res(x, ids, d_res, ...) in one
+/// launch (1..8 rows), the launch ahead of the CPU experts' doorbell removed.  `row` is n_embd; x / x_out hold
+/// n_tok rows of it.  per_token: publish only the rows of the tokens that route a non-resident expert (every
+/// consumer that can change an output reads a row only for a pair it computes).
+void native_router_top10_publish_res(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x,
+                                     const int32_t* d_res, int n_expert, int64_t row, float* x_out, int32_t* ids_out,
+                                     uint32_t* seq, bool per_token, void* stream);
 /// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
