@@ -329,9 +329,13 @@ public:
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
-    /// #5188 (--prefill-head-alias): every captured window graph is destroyed, so the next window of each size captures
-    /// again and reads the buffers where they are now (the output head came back at another address).  Refuses (false)
-    /// while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
+    /// #5188 (--prefill-head-alias), and set_pcie_off: every captured window graph is destroyed - the per-T windows
+    /// and the batch layouts' window graphs - so the next window of each size captures again and reads the buffers
+    /// where they are now (the output head came back at another address) with the shape asked for now.  A batch
+    /// layout's commit graph goes with its window graph (evict_batch_graph destroys the pair and looks the key up in
+    /// exec_bm_ only: a commit graph left without its window is one no eviction can reach again).  `commit_exec_`,
+    /// save_bm_ and dcommit_bm_ stay: they are captured outside record_window, so they carry no window shape.
+    /// Refuses (false) while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
     bool drop_window_graphs(int& dropped, std::string& err);
 
     // ---- PIPELINED WINDOWS (--pipeline-windows, a layer split on two GPUs).  One conversation's windows with the
@@ -440,6 +444,13 @@ public:
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
     }
+    /// The pool plans no PCIe share (--pcie-frac 0): the window graph leaves that path out - no flag-B wait, no
+    /// staging copy, no empty launch.  The choice is captured INTO the graphs, so changing it destroys the ones
+    /// already captured (drop_window_graphs) and they are captured again on the next window of each shape.  A
+    /// request can set a share of its own (the `pcie_frac` tuning key), so this is called again whenever that
+    /// share crosses 0.  A no-op when the value does not change; `err` carries a refusal (a prelaunched window).
+    bool set_pcie_off(bool off, std::string& err);
+    bool pcie_off() const { return pcie_off_; }
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
     /// each step's GPU work (the plan's arrival, the PCIe part's start, the wait for the CPU's rows; GPU clock), the host
@@ -734,6 +745,7 @@ private:
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
+    bool pcie_off_ = false;                                      // set_pcie_off: no PCIe share (--pcie-frac 0)
     // STRATA_MEGAKERNEL=1 (RDNA3/4 persistent GDN dense chain): device counter scratch + mapped stall word
     unsigned* mk_counters_ = nullptr;
     unsigned* h_mk_stall_ = nullptr;
