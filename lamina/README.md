@@ -16,10 +16,12 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 | 4 | IQ2_S one-token CPU kernel: named-register rewrite (E) | `issues/15/10` | (under IQ_FAST) |
 | 5 | Fold the CPU experts' doorbell into the batched router launch | `issues/16/10` | `STRATA_ROUTE_PUBLISH=2` |
 | 6 | Let the combine read the CPU rows in place | `issues/16/11` | `STRATA_COMBINE_CPU=1`, `STRATA_WAIT_FUSE=1` |
+| 7 | Add an RDNA wavefront-per-row MMVQ layer for the 32-element formats | `issues/21/04` | `STRATA_RDNA_MMVQ_WAVE=3` |
+| 8 | Add a bitwise parity test for STRATA_RDNA_MMVQ_WAVE | `issues/21/05` | test (`mmvq_wave_parity`) |
 
 ## Configuration
 
-- `lamina.env`: the engine environment Lamina runs with (U4 set + `IQ_FAST` + R5 switches + `STRATA_Q6_PACKED=0`).
+- `lamina.env`: the engine environment Lamina runs with (U4 set + `IQ_FAST` + R5 switches + `STRATA_Q6_PACKED=0` + `STRATA_RDNA_MMVQ_WAVE=3`).
 - `engine-args.txt`: engine argv (preset "UP 256K" + `--draft-conf 0.5`).
 - hipBLASLt table: `build-hip/tuning/gfx1100-hipblaslt-100200.txt` must sit beside the exe (`STRATA_HIPBLASLT_TABLE=on`); without it prefill GEMMs differ and window hashes diverge from window 0.
 
