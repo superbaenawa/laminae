@@ -1,4 +1,5 @@
-# Laminae engine argv (after --serve), as launched by control 0.1.66 serve/server.py with preset "UP 256K" + user_args --draft-conf 0.5.
+# Laminae engine argv (after --serve), as launched by control 0.1.66 serve/server.py with preset "UP 256K" + user_args --draft-conf 0.5 --draft-model <san-digital pack>.
+# --draft-model must go through user_args: control rewrites it otherwise (see README, Drafter).
 # Paths are this machine's (RX 7900 XTX box). Captured 2026-11-25 from the ticket 16 P2 run (pp/p2_P2_1.ps).
 --pack <data>/packs/iq3_s
 --native <models>/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
@@ -13,7 +14,7 @@
 --ple-io direct
 --adapt-every 1
 --draft dflash2
---draft-model <data>/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack
+--draft-model <data>/dflash2-sandigital/sd.q4_0-selq4.pack
 --draft-fallback none
 --mtp-draft-vocab <data>/mtp/rt/draft_vocab.bin
 --spec 6

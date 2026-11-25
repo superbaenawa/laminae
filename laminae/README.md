@@ -23,9 +23,20 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 ## Configuration
 
 - `laminae.env`: the engine environment Laminae runs with (U4 set + `IQ_FAST` + R5 switches + `STRATA_Q6_PACKED=0` + `STRATA_RDNA_MMVQ_WAVE=3`).
-- `engine-args.txt`: engine argv (preset "UP 256K" + `--draft-conf 0.5`).
+- `engine-args.txt`: engine argv (preset "UP 256K" + `--draft-conf 0.5` + `--draft-model` san-digital pack).
 - Control config: `"idle_unload_s": 600` (unload the model after 10 min without requests; with patch 9 the card then runtime-suspends).
 - hipBLASLt table: `build-hip/tuning/gfx1100-hipblaslt-100200.txt` must sit beside the exe (`STRATA_HIPBLASLT_TABLE=on`); without it prefill GEMMs differ and window hashes diverge from window 0.
+
+## Drafter
+
+DFlash2 drafter = san-digital pack, conf 0.5 (ticket 27: solo decode +4.7% [1.014, 1.081] vs the incoai pack; long 14K, prefill, TTFT unchanged; conf 0.4/0.3, `--spec 8` and a calibrated stop rule did not beat 0.5).
+
+- Source: HF `san-digital/Qwen3.8-Flash-Next-DFlash2` rev `f2e039a6` (`model.safetensors` sha256 `a75fee73e46545c71e40808d3de14f8b45d4237763e768aaf4aa78db914f433c`). Licence: Qwen Community 1.0 + Apache 2.0 (check before any public release).
+- Convert (`terminal/tools/dflash2_pack.py`):
+  - `python -I dflash2_pack.py model.safetensors config.json sd.q4_0.pack --q4_0`
+  - `python -I dflash2_pack.py --convert-selector sd.q4_0.pack sd.q4_0-selq4.pack`
+- Result `sd.q4_0-selq4.pack` sha256 `dc39f76a5a0bda812e590d66523d6ce4c6ad68c79a524db0dd929cd9b6a4397b`; its vocab index is identical to the incoai pack's.
+- Pass `--draft-model` and `--draft-conf` in the control config `user_args`; control rewrites them in the preset argv.
 
 Code defaults that are on without any env (not visible in `/proc/<pid>/environ`):
 
