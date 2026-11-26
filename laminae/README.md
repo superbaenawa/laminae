@@ -19,6 +19,7 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 | 7 | Add an RDNA wavefront-per-row MMVQ layer for the 32-element formats | `21/04` | `STRATA_RDNA_MMVQ_WAVE=3` |
 | 8 | Add a bitwise parity test for STRATA_RDNA_MMVQ_WAVE | `21/05` | test (`mmvq_wave_parity`) |
 | 9 | Let an idle AMD card runtime-suspend while the engine is unloaded | `25/01` | control (with `idle_unload_s`) |
+| 10 | Create the DFlash2 fork stream only when the fork runs | `28/20` | (with `STRATA_DF2_PRIO=1`) |
 
 ## Configuration
 
@@ -38,7 +39,7 @@ DFlash2 drafter = san-digital pack, conf 0.5 (ticket 27: solo decode +4.7% [1.01
   - `python -I dflash2_pack.py --convert-selector sd.q4_0.pack sd.q4_0-selq4.pack`
 - Result `sd.q4_0-selq4.pack` sha256 `dc39f76a5a0bda812e590d66523d6ce4c6ad68c79a524db0dd929cd9b6a4397b`; its vocab index is identical to the incoai pack's.
 - Pass `--draft-model` and `--draft-conf` in the control config `user_args`; control rewrites them in the preset argv.
-- `STRATA_DF2_PRIO=1`: the drafter streams at high priority (HIP builds leave them at default priority; CUDA builds default to high). Without it `draft` in `strata decode timing` is ~1.8 or ~3.9 ms/window depending on the engine start (the round queues behind the verifier's async commit). ticket 28: fast mode 1/6 -> 5/6 runs, solo decode +8.2% [1.036, 1.130], bit-identical (first-logit dumps 36/36). One run in six still lands slow.
+- `STRATA_DF2_PRIO=1`: the drafter streams at high priority (HIP builds leave them at default priority; CUDA builds default to high). Without it `draft` in `strata decode timing` is ~1.8 or ~3.9 ms/window depending on the engine start (the round queues behind the verifier's async commit). ticket 28: fast mode 1/6 -> 5/6 runs, solo decode +8.2% [1.036, 1.130], bit-identical (first-logit dumps 36/36). One run in six still lands slow. Patch 10 is needed with it: without it the unused fork stream `cs2_` holds a second high-priority queue, the process opens 9 compute queues on a card that gives it 8 slots, and the loaded-idle card stays 100% busy at ~77-81 W instead of ~13-20 W (ticket 28 N1: 8 queues, fast mode kept 7/10 vs 3/10 without PRIO, bits at the self-compare floor).
 
 Code defaults that are on without any env (not visible in `/proc/<pid>/environ`):
 
