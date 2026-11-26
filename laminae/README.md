@@ -22,10 +22,10 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 
 ## Configuration
 
-- `laminae.env`: the engine environment Laminae runs with (U4 set + `IQ_FAST` + R5 switches + `STRATA_Q6_PACKED=0` + `STRATA_RDNA_MMVQ_WAVE=3`).
+- `laminae.env`: the engine environment Laminae runs with (U4 set + `IQ_FAST` + R5 switches + `STRATA_Q6_PACKED=0` + `STRATA_RDNA_MMVQ_WAVE=3` + hipBLASLt table below).
 - `engine-args.txt`: engine argv (preset "UP 256K" + `--draft-conf 0.5` + `--draft-model` san-digital pack).
 - Control config: `"idle_unload_s": 600` (unload the model after 10 min without requests; with patch 9 the card then runtime-suspends).
-- hipBLASLt table: `build-hip/tuning/gfx1100-hipblaslt-100200.txt` must sit beside the exe (`STRATA_HIPBLASLT_TABLE=on`); without it prefill GEMMs differ and window hashes diverge from window 0.
+- hipBLASLt table: `gfx1100-hipblaslt-100200-laminae.txt` (this directory), copied to the path in `STRATA_HIPBLASLT_TUNING` (this machine: `<data>/hipblaslt/`). It is the bundled `build-hip/tuning/gfx1100-hipblaslt-100200.txt` (26 rows) plus 6 tuned rows for bf16 N10240 K2560 (T 1024..32768, solution 542), a prefill GEMM the bundled table lacks (it fell back to hipBLAS at every T; nearest-T lookup covers T<1024 and >32768). ticket 17: 16K-32K prefill +1.3-1.5%, TTFT 14K -1.1%, decode neutral; KL 0.000414, top-1 36/36, not bit-identical to the bundled table. V1 solution IDs are tied to hipBLASLt 100200: on an engine/hipBLASLt bump re-check shapes with `STRATA_HIPBLASLT_VERBOSE=1` and retune (`tune_hipblaslt`). Without a table prefill GEMMs differ and window hashes diverge from window 0.
 
 ## Drafter
 
