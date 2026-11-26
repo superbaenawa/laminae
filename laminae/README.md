@@ -26,6 +26,7 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 - `engine-args.txt`: engine argv (preset "UP 256K" + `--draft-conf 0.5` + `--draft-model` san-digital pack).
 - Control config: `"idle_unload_s": 600` (unload the model after 10 min without requests; with patch 9 the card then runtime-suspends).
 - hipBLASLt table: `gfx1100-hipblaslt-100200-laminae.txt` (this directory), copied to the path in `STRATA_HIPBLASLT_TUNING` (this machine: `<data>/hipblaslt/`). It is the bundled `build-hip/tuning/gfx1100-hipblaslt-100200.txt` (26 rows) plus 6 tuned rows for bf16 N10240 K2560 (T 1024..32768, solution 542), a prefill GEMM the bundled table lacks (it fell back to hipBLAS at every T; nearest-T lookup covers T<1024 and >32768). ticket 17: 16K-32K prefill +1.3-1.5%, TTFT 14K -1.1%, decode neutral; KL 0.000414, top-1 36/36, not bit-identical to the bundled table. V1 solution IDs are tied to hipBLASLt 100200: on an engine/hipBLASLt bump re-check shapes with `STRATA_HIPBLASLT_VERBOSE=1` and retune (`tune_hipblaslt`). Without a table prefill GEMMs differ and window hashes diverge from window 0.
+- `STRATA_PF_F16=2`: 128-token pair FP16 WMMA prefill kernel (`native_h11p_kernel`). Same value as the gfx11 WMMA default table today, written explicitly so a table change on an engine bump does not move it. ticket 29: vs `=1` prefill 16K +0.8% [1.006, 1.010], 32K +1.1% [1.003, 1.018], 4K and decode neutral; KL 0.000216, top-1 36/36, not bit-identical to `=1`.
 
 ## Drafter
 
@@ -42,7 +43,6 @@ DFlash2 drafter = san-digital pack, conf 0.5 (ticket 27: solo decode +4.7% [1.01
 Code defaults that are on without any env (not visible in `/proc/<pid>/environ`):
 
 - gfx11 table (17 switches): `CVEC_FUSE TOPK_REG_MIN_BLOCKS Q8_PACKED Q6_PACKED MMVF_ROWS ATTN_LANECELL ATTN_MERGE_V2 EXPERT_V2 EXPERT_V2K EXPDEC TSUM LFUSE GDN_SPLIT PLE_BATCH SMALL_UNR GR_Q32_G GR_Q8_PFS` (Laminae overrides `Q6_PACKED=0`)
-- gfx11 WMMA table `PF_F16=2` (128-token pair FP16 WMMA `native_h11p_kernel`; Laminae used to pin `=1`). ticket 29: prefill 16K +0.8% [1.006, 1.010], 32K +1.1% [1.003, 1.018], 4K and decode neutral; KL 0.000216, top-1 36/36, not bit-identical to `=1`.
 - `HC_Q8` on for discrete RDNA3 (`native_dense.cpp`, logs "8-bit hyper-connection weights are on")
 
 ## Rules
