@@ -42,6 +42,7 @@ DFlash2 drafter = san-digital pack, conf 0.5 (ticket 27: solo decode +4.7% [1.01
 Code defaults that are on without any env (not visible in `/proc/<pid>/environ`):
 
 - gfx11 table (17 switches): `CVEC_FUSE TOPK_REG_MIN_BLOCKS Q8_PACKED Q6_PACKED MMVF_ROWS ATTN_LANECELL ATTN_MERGE_V2 EXPERT_V2 EXPERT_V2K EXPDEC TSUM LFUSE GDN_SPLIT PLE_BATCH SMALL_UNR GR_Q32_G GR_Q8_PFS` (Laminae overrides `Q6_PACKED=0`)
+- gfx11 WMMA table `PF_F16=2` (128-token pair FP16 WMMA `native_h11p_kernel`; Laminae used to pin `=1`). ticket 29: prefill 16K +0.8% [1.006, 1.010], 32K +1.1% [1.003, 1.018], 4K and decode neutral; KL 0.000216, top-1 36/36, not bit-identical to `=1`.
 - `HC_Q8` on for discrete RDNA3 (`native_dense.cpp`, logs "8-bit hyper-connection weights are on")
 
 ## Rules
