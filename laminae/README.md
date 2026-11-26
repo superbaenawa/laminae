@@ -37,6 +37,7 @@ DFlash2 drafter = san-digital pack, conf 0.5 (ticket 27: solo decode +4.7% [1.01
   - `python -I dflash2_pack.py --convert-selector sd.q4_0.pack sd.q4_0-selq4.pack`
 - Result `sd.q4_0-selq4.pack` sha256 `dc39f76a5a0bda812e590d66523d6ce4c6ad68c79a524db0dd929cd9b6a4397b`; its vocab index is identical to the incoai pack's.
 - Pass `--draft-model` and `--draft-conf` in the control config `user_args`; control rewrites them in the preset argv.
+- `STRATA_DF2_PRIO=1`: the drafter streams at high priority (HIP builds leave them at default priority; CUDA builds default to high). Without it `draft` in `strata decode timing` is ~1.8 or ~3.9 ms/window depending on the engine start (the round queues behind the verifier's async commit). ticket 28: fast mode 1/6 -> 5/6 runs, solo decode +8.2% [1.036, 1.130], bit-identical (first-logit dumps 36/36). One run in six still lands slow.
 
 Code defaults that are on without any env (not visible in `/proc/<pid>/environ`):
 
