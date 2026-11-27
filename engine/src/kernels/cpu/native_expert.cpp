@@ -15,6 +15,9 @@
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#if STRATA_LAMINAE
+#include "strata/laminae/iq_fast.hpp"   // the layer's one-token i-quant rows (cmake/laminae.cmake)
+#endif
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
@@ -598,34 +601,14 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
         return;
     }
-    // rdna3 port of upstream #6085: STRATA_IQ_FAST=1 (opt-in) takes a lone token of IQ3_XXS / IQ3_S / IQ2_S through
-    // the in-register-lookup rows in ggml-cpu's order (the same bits as the one-token rows below and ggml's dot)
-    // IQ2_S keeps the code-plane one-token rows below (iq2s_gu_rows_1t: 1.17x ggml on Zen 4, where fast_row_x<22> was 0.94x)
-    if (Arithmetic == NativeArithmetic::Default && nt == 1 && nt < native_gu_mt_min(f.gu_type) && f.tail_off == 0 && avx512 &&
-        iq512_fast_on() && f.gu_type != 22 &&
-        iq512_fast_gu_rows_1t(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1))
+#if STRATA_LAMINAE
+    // the layer's lone-token i-quant rows (IQ_FAST, IQ3_S, IQ2_S, IQ3_XXS), in that order: src/laminae/cpu/iq_fast.cpp.
+    // Each is bit for bit what it replaces, and none is taken unless Arithmetic is Default.
+    if (laminae::iq_fast_gu_rows_1t(f.gu_type, blob, f.gu_row, f.up_off, f.tail_off, (int) f.n_embd, act[0], ff[0],
+                                    r0, r1, nt, native_gu_mt_min(f.gu_type), avx512,
+                                    Arithmetic == NativeArithmetic::Default))
         return;
-    // IQ3_S below the multi-token rule: the byte-plane kernel, bit for bit ggml-cpu's dot here (2.6x per core on Zen 5).
-    // STRATA_IQ3S_1T=0: ggml's.
-    static const bool iq3s_1t = avx512 && iq3s_1t_supported() && [] { const char* v = std::getenv("STRATA_IQ3S_1T"); return v == nullptr || std::atoi(v) != 0; }();
-    if (Arithmetic == NativeArithmetic::Default && iq3s_1t && f.gu_type == 21 && nt == 1 && nt < native_gu_mt_min(f.gu_type)) {
-        iq3s_gu_rows_1t(blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
-        return;
-    }
-    // IQ2_S the same way (bit for bit ggml's ggml_vec_dot_iq2_s_q8_K, the grid as 2-bit code planes through
-    // vpermt2b).  STRATA_IQ2S_1T=0: ggml's.
-    static const bool iq2s_1t = avx512 && iq2s_1t_supported() && [] { const char* v = std::getenv("STRATA_IQ2S_1T"); return v == nullptr || std::atoi(v) != 0; }();
-    if (Arithmetic == NativeArithmetic::Default && iq2s_1t && f.gu_type == 22 && nt == 1 && nt < native_gu_mt_min(f.gu_type) &&
-        f.tail_off == 0) {
-        iq2s_gu_rows_1t(blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
-        return;
-    }
-    // IQ3_XXS the same way (bit for bit ggml's ggml_vec_dot_iq3_xxs_q8_K).  STRATA_IQ3XXS_1T=0: ggml's.
-    static const bool iq3xxs_1t = avx512 && iq3xxs_1t_supported() && [] { const char* v = std::getenv("STRATA_IQ3XXS_1T"); return v == nullptr || std::atoi(v) != 0; }();
-    if (Arithmetic == NativeArithmetic::Default && iq3xxs_1t && f.gu_type == 18 && nt == 1 && nt < native_gu_mt_min(f.gu_type)) {
-        iq3xxs_gu_rows_1t(blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
-        return;
-    }
+#endif
     // 0.2.5 (AVX-512 CPUs where a gather is cheap: Intel Sapphire Rapids and later): ONE token of an IQ3_XXS / IQ3_S expert on the
     // 512-bit exact rows, ggml-cpu's single-token AVX2 dot bit for bit with the grid words gathered: 1.3x ggml's dot on a Xeon 8468
     // (x512_bench), the same output.  Where the multi-token rule (#152) already sends one token to the multi-token kernel
@@ -722,6 +705,11 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             // Otherwise use the singleton dot below, keeping its row-major weight reuse across tokens.
         } else {
             if (avx512 && iq512_supported(f.gu_type)) {
+#if STRATA_LAMINAE
+                // the layer's STRATA_IQ_FAST rows first (src/laminae/cpu/iq_fast.cpp), the same bits; false for
+                // every type it does not take and whenever the switch is off
+                if (!laminae::iq_fast_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1))
+#endif
                 iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
@@ -853,12 +841,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         q50_512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // AVX-512 IQ4_NL down rows (upstream PR #6262 kernel, 2026-11-19): the same bits as the two paths it replaces - ggml's
-    // dot below the #152 rule, the AVX-2 multi-token rows from it on.  STRATA_NO_IQ4NL512=1: those paths.
-    static const bool iq4nl512 = cpu_avx512_ok() && std::getenv("STRATA_NO_IQ4NL512") == nullptr;
-    if (Arithmetic == NativeArithmetic::Default && iq4nl512 && f.d_type == 20 && f.tail_off == 0 &&
-        iq4nl512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, nt >= mt_min && iq4nl_mt, out, r0, r1))
+#if STRATA_LAMINAE
+    // the layer's AVX-512 IQ4_NL down rows: src/laminae/cpu/iq_fast.cpp, the same bits as the two paths below
+    if (laminae::iq_fast_down_rows(f.d_type, blob + f.down_off, f.d_row, f.tail_off, (int) f.n_ff, hq, nt,
+                                   nt >= mt_min && iq4nl_mt, out, r0, r1,
+                                   Arithmetic == NativeArithmetic::Default))
         return;
+#endif
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
         if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

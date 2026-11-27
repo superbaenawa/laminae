@@ -27,6 +27,21 @@ endmacro()
 # the targets and the GPU section's variables are.
 macro(strata_laminae_attach)
 if(STRATA_LAMINAE)
+  # the one-token CPU expert kernels and the opt-in STRATA_IQ_FAST rows (src/laminae/cpu/iq_fast.cpp).  Part of
+  # strata_kernels_cpu: the hooks that call them sit in that target's native_expert.cpp, and the third_party/ggml
+  # include they need is already PRIVATE on it (strata_cpu_native_experts).
+  if(TARGET strata_kernels_cpu AND STRATA_CPU_X86 AND STRATA_NATIVE_EXPERTS)
+    target_sources(strata_kernels_cpu PRIVATE src/laminae/cpu/iq_fast.cpp)
+    if(MSVC)
+      set_source_files_properties(src/laminae/cpu/iq_fast.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    else()
+      # the flags of src/kernels/cpu/iq_avx512.cpp plus -mavx512bitalg: the IQ3_XXS sign parity of the IQ_FAST rows
+      # uses vpopcntb.  Only this file needs it, so the upstream unit keeps upstream's flags.
+      set_source_files_properties(src/laminae/cpu/iq_fast.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mavx512bitalg;-mbmi2;-mf16c;-mfma")
+    endif()
+  endif()
+
   # ---- the engine-side paths and the gates that pick them ----
   if(TARGET strata_engine)
     target_sources(strata_engine PRIVATE src/laminae/verify_hooks.cpp)
