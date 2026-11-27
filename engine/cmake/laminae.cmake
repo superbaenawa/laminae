@@ -42,11 +42,15 @@ if(STRATA_LAMINAE)
     endif()
   endif()
 
-  # ---- the GPU kernels ----
+  # The GPU kernels, called from the hooks in src/core/verify.cpp and src/kernels/cuda/native_mmvq.cu.  They join
+  # strata_kernels, the target those files belong to, so the hooks resolve without a stub on any backend.  The HIP
+  # backend's glob over src/**/*.cu (cmake/hip_backend.cmake) has already given them LANGUAGE HIP; a CUDA build
+  # compiles them as CUDA.
   if(TARGET strata_kernels)
     target_sources(strata_kernels PRIVATE
                    src/laminae/cuda/route_publish.cu
-                   src/laminae/cuda/combine_cpu.cu)
+                   src/laminae/cuda/combine_cpu.cu
+                   src/laminae/cuda/wave_mmvq.cu)
   endif()
 
   # ---- the engine-side paths and the gates that pick them ----

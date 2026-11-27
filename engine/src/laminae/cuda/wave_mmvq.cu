@@ -1,25 +1,28 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
-// src/kernels/cuda/rdna_wave_mmvq.cu - RDNA3/RDNA3.5/RDNA4 (gfx1100..gfx1201) wavefront-per-row decode GEMV for the
+// src/laminae/cuda/wave_mmvq.cu - RDNA3/RDNA3.5/RDNA4 (gfx1100..gfx1201) wavefront-per-row decode GEMV for the
 // four 32-element formats (Q4_0, Q5_0, Q8_0, IQ4_NL), the shapes native_mmvq.cu's small_mmvq serves:
-//   - rdna_wave_exact_kernel<F, NCOLS>: the generic layout's four-warp partial sums reproduced in ONE Wave32's
+//   - wave_exact_kernel<F, NCOLS>: the generic layout's four-warp partial sums reproduced in ONE Wave32's
 //     registers, so every output is BITWISE the generic EXACT layout's, without the LDS exchange or the barrier
-//   - rdna_wave_kernel<F, NCOLS, R>:    one Wave32 per R rows, the plain wavefront layout (NOT bitwise the generic
+//   - wave_kernel<F, NCOLS, R>:    one Wave32 per R rows, the plain wavefront layout (NOT bitwise the generic
 //     layout: a lane's blocks are strided WARP / F::T apart, so the partial sums bundle differently)
 //
 // OFF unless STRATA_RDNA_MMVQ_WAVE is set; a declining call returns false and the caller keeps the layout it had.
-//   STRATA_RDNA_MMVQ_WAVE=1  every shape, rdna_wave_kernel
-//   STRATA_RDNA_MMVQ_WAVE=2  the measured shapes only (the screen below), rdna_wave_kernel
-//   STRATA_RDNA_MMVQ_WAVE=3  those shapes, rdna_wave_exact_kernel - the arm with a bitwise claim
+//   STRATA_RDNA_MMVQ_WAVE=1  every shape, wave_kernel
+//   STRATA_RDNA_MMVQ_WAVE=2  the measured shapes only (the screen below), wave_kernel
+//   STRATA_RDNA_MMVQ_WAVE=3  those shapes, wave_exact_kernel - the arm with a bitwise claim
 //   STRATA_MMVQ_R=2|4        rows a wavefront takes in modes 1 and 2 (multi-column calls); mode 3 ignores it
 //
-// Why a file of its own: the kernels here call SmallTraits::load / ::apply, and adding call sites to them inside
-// native_mmvq.cu moved that file's own inliner cost model and repacked (VOPD) 142 of its 504 kernels - the same
-// arithmetic, different instruction packing, but no longer byte for byte the ISA the switch-off engine was
-// measured with.  A second translation unit cannot do that: the traits come from native_mmvq_small.cuh, so there
-// is still exactly ONE definition of the arithmetic, and native_mmvq.cu is untouched below its one call.
-#include "strata/kernels/native_mmvq.hpp"
+// Why a translation unit of its own, rather than more kernels inside native_mmvq.cu: the kernels here call
+// SmallTraits::load / ::apply, and adding call sites to them inside that file moved its own inliner cost model
+// and repacked (VOPD) 142 of its 504 kernels - the same arithmetic, different instruction packing, but no longer
+// byte for byte the ISA the switch-off engine was measured with.  A second translation unit cannot do that, and
+// in this layer it cannot even be tempted to: native_mmvq.cu keeps every line it had but the one hook.
+//
+// The traits come from this directory's own wave_mmvq_small.cuh, a transcription of the upstream ones (see that
+// file for why a copy, and for the parity test that catches it drifting).
+#include "strata/laminae/wave_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -29,20 +32,20 @@
 #include <cstdlib>
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-#include "native_mmvq_small.cuh"
-#include "s26_tsum.cuh"
+#include "wave_mmvq_small.cuh"
+#include "../../kernels/cuda/s26_tsum.cuh"   // the engine's cross-lane token sum, used here exactly as the generic tail uses it
 #endif
 
-namespace strata::kernels {
-
-bool rdna_wave_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+namespace strata::laminae {
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
+namespace s26ts = ::strata::kernels::s26ts;
+
 // A Wave32 per row, 256 threads a block: the launch shape rdna_mmvq.cu's own wavefront-per-row kernels use on
-// this architecture.  WAVE is WARP here by construction - the reductions below are warp_sum / s26ts::tsum, which
-// are WARP wide - and a wave64 target is served by native_mmvq.cu's own gfx906 arm, not by this file.
+// this architecture.  WAVE is WARP here by construction - the reduction below is s26ts::tsum, which is WARP
+// wide - and a wave64 target is served by native_mmvq.cu's own gfx906 arm, not by this file.
 constexpr int WAVE = WARP;
 constexpr int WAVE_LOG2 = 5;
 constexpr int WAVE_BLOCK = 256;
@@ -92,7 +95,7 @@ bool shape_admitted(int n_in, int n_out) { return n_in <= 1024 || (n_in <= 2560 
 
 // ---- mode 3: the generic layout's partial sums, in one wavefront's registers --------------------------------
 //
-// native_mmvq_multi_kernel<F, NCOLS, WARPS, 1> gives thread tid = WARP * threadIdx.y + threadIdx.x the blocks
+// native_mmvq.cu's native_mmvq_multi_kernel<F, NCOLS, WARPS, 1> gives thread tid = WARP * threadIdx.y + threadIdx.x the blocks
 // kbx = tid / F::T, + F::BPI, + 2 * F::BPI, ... of its row, adds the four warps' partial sums in warp order
 // (((t0 + t1) + t2) + t3) and reduces across the 32 lanes with an xor butterfly.  Here group g of one wavefront
 // holds what thread lane + g * WARP held, the groups are added in that same order, and the lane reduction is the
@@ -113,7 +116,7 @@ bool shape_admitted(int n_in, int n_out) { return n_in <= 1024 || (n_in <= 2560 
 // the parallelism the unroller can reach without holding more state.
 template <typename F, int NCOLS>
 __launch_bounds__(WAVE_BLOCK)
-__global__ void rdna_wave_exact_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+__global__ void wave_exact_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                        float* __restrict__ y, int n_in, int n_out) {
     static_assert(WARP % F::T == 0, "a warp's lanes must tile the threads that share a weight block");
     static_assert(F::BPI == WARPS * (WARP / F::T), "the generic layout's blocks per iteration");
@@ -165,7 +168,7 @@ __global__ void rdna_wave_exact_kernel(const typename F::Block* __restrict__ w, 
 // R rows a wavefront share one pass over the activations.
 template <typename F, int NCOLS, int R>
 __launch_bounds__(WAVE_BLOCK)
-__global__ void rdna_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+__global__ void wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                  float* __restrict__ y, int n_in, int n_out) {
     static_assert(WAVE % F::T == 0, "a wavefront's lanes must tile the threads that share a weight block");
     constexpr int BPIW = WAVE / F::T;
@@ -211,7 +214,7 @@ template <typename F, int NCOLS, int R>
 void launch_rows(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     constexpr int ROWS_PER_BLOCK = WAVES_PER_BLOCK * R;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK);
-    rdna_wave_kernel<F, NCOLS, R><<<blocks, WAVE_BLOCK, 0, s>>>(w, x, y, n_in, n_out);
+    wave_kernel<F, NCOLS, R><<<blocks, WAVE_BLOCK, 0, s>>>(w, x, y, n_in, n_out);
 }
 
 template <typename F, int NCOLS>
@@ -222,7 +225,7 @@ void launch_cols(const void* weights, const void* x_q8_1, float* y, int n_in, in
     // both are set - a configuration whose numbers then answer a different question than the one asked.)
     if (mode().exact) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WAVES_PER_BLOCK - 1) / WAVES_PER_BLOCK);
-        rdna_wave_exact_kernel<F, NCOLS><<<blocks, WAVE_BLOCK, 0, s>>>(w, x, y, n_in, n_out);
+        wave_exact_kernel<F, NCOLS><<<blocks, WAVE_BLOCK, 0, s>>>(w, x, y, n_in, n_out);
         return;
     }
     if constexpr (NCOLS > 1 && NCOLS * 2 <= WAVE_MAX_ROW_COLS) {
@@ -240,11 +243,11 @@ void launch_cols(const void* weights, const void* x_q8_1, float* y, int n_in, in
     launch_rows<F, NCOLS, 1>(w, x, y, n_in, n_out, s);
 }
 
-// Above WAVE_MAX_NCOLS nothing is instantiated and the call declines, the way the other rdna_*_mmvq entries in
-// this directory decline - native_mmvq.cu then runs the layout it would have run anyway.
+// Above WAVE_MAX_NCOLS nothing is instantiated and the call declines, the way the engine's own rdna_*_mmvq
+// entries decline - native_mmvq.cu then runs the layout it would have run anyway.
 template <typename F>
 bool launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-#define STRATA_WAVE_CASE(N)                                                  \
+#define STRATA_LAMINAE_WAVE_CASE(N)                                                  \
     case N:                                                                  \
         if constexpr (N <= WAVE_MAX_NCOLS) {                                 \
             launch_cols<F, N>(w, x, y, n_in, n_out, s);                      \
@@ -253,35 +256,35 @@ bool launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
             return false;                                                    \
         }
     switch (ncols) {
-        STRATA_WAVE_CASE(1)
-        STRATA_WAVE_CASE(2)
-        STRATA_WAVE_CASE(3)
-        STRATA_WAVE_CASE(4)
-        STRATA_WAVE_CASE(5)
-        STRATA_WAVE_CASE(6)
-        STRATA_WAVE_CASE(7)
-        STRATA_WAVE_CASE(8)
+        STRATA_LAMINAE_WAVE_CASE(1)
+        STRATA_LAMINAE_WAVE_CASE(2)
+        STRATA_LAMINAE_WAVE_CASE(3)
+        STRATA_LAMINAE_WAVE_CASE(4)
+        STRATA_LAMINAE_WAVE_CASE(5)
+        STRATA_LAMINAE_WAVE_CASE(6)
+        STRATA_LAMINAE_WAVE_CASE(7)
+        STRATA_LAMINAE_WAVE_CASE(8)
 #if STRATA_VERIFY_MAX_T > 8
-        STRATA_WAVE_CASE(9)
-        STRATA_WAVE_CASE(10)
-        STRATA_WAVE_CASE(11)
-        STRATA_WAVE_CASE(12)
+        STRATA_LAMINAE_WAVE_CASE(9)
+        STRATA_LAMINAE_WAVE_CASE(10)
+        STRATA_LAMINAE_WAVE_CASE(11)
+        STRATA_LAMINAE_WAVE_CASE(12)
 #if STRATA_VERIFY_MAX_T > 12
-        STRATA_WAVE_CASE(13)
-        STRATA_WAVE_CASE(14)
-        STRATA_WAVE_CASE(15)
-        STRATA_WAVE_CASE(16)
+        STRATA_LAMINAE_WAVE_CASE(13)
+        STRATA_LAMINAE_WAVE_CASE(14)
+        STRATA_LAMINAE_WAVE_CASE(15)
+        STRATA_LAMINAE_WAVE_CASE(16)
 #endif
 #endif
         default: return false;
     }
-#undef STRATA_WAVE_CASE
+#undef STRATA_LAMINAE_WAVE_CASE
 }
 
 }  // namespace
 
-bool rdna_wave_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols,
-                    void* stream) {
+bool wave_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols,
+               void* stream) {
     const Mode& m = mode();
     if (m.off || ncols < 1 || ncols > WAVE_MAX_NCOLS) return false;
     if (n_in % 32 != 0 || n_in <= 0 || n_out <= 0) return false;
@@ -299,8 +302,8 @@ bool rdna_wave_mmvq(int type, const void* w, const void* xq, float* y, int n_in,
 
 #else
 
-bool rdna_wave_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
+bool wave_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif
 
-}  // namespace strata::kernels
+}  // namespace strata::laminae

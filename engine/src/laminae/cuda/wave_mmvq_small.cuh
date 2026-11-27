@@ -1,15 +1,25 @@
-// src/kernels/cuda/native_mmvq_small.cuh - the four 32-element GGUF weight formats (Q4_0, Q5_0, Q8_0, IQ4_NL),
-// the iteration traits the multi-column dot products read them with, and the handful of pieces those traits need.
+// src/laminae/cuda/wave_mmvq_small.cuh - the layer's own copy of the four 32-element GGUF weight formats (Q4_0,
+// Q5_0, Q8_0, IQ4_NL), the iteration traits its wavefront kernels read them with, and the pieces those traits
+// need.
 //
-// Lifted OUT of native_mmvq.cu unchanged so that native_mmvq.cu and rdna_wave_mmvq.cu share ONE definition of
-// SmallTraits rather than a copy that can drift: a layout whose whole claim is "bitwise the generic layout's"
-// cannot be checked against a second transcription of the arithmetic it is meant to reproduce.  Everything here
-// keeps the internal linkage it had - the header opens the same `namespace strata::kernels { namespace { } }`
-// the including translation unit opens - so the move changes no symbol and no generated code (checked: the
-// native_mmvq.cu device ISA is byte for byte what it was, per symbol).
+// A COPY, deliberately.  The originals live in the anonymous namespace of the upstream src/kernels/cuda/
+// native_mmvq.cu, where no second translation unit can reach them, and lifting them into a shared header would
+// be an upstream edit of exactly the kind this layer exists to avoid: it would make every rebase a file-sized
+// merge of native_mmvq.cu instead of a hook-sized one.  So the text below is transcribed from that file,
+// CHARACTER FOR CHARACTER inside `load` and `apply` - the whole claim of src/laminae/cuda/wave_mmvq.cu is that
+// its outputs are bitwise the generic layout's, and that claim is only as good as this transcription.  Nothing
+// here may be "tidied": a reassociated product or a folded constant is a different float.
+//
+// THE DRIFT THIS CAN HAVE, AND WHAT CATCHES IT.  An upstream change to SmallTraits does not reach this file, so
+// the two definitions can silently diverge at a rebase.  That is what src/laminae/tests/wave_mmvq_parity.cpp
+// is for: it runs the upstream kernels and this layer's kernels on the same bytes and compares their outputs
+// bit for bit, so a divergence here fails mmvq_wave_parity rather than reaching a model.  After any rebase that
+// touches native_mmvq.cu's 32-element formats, diff them against this file and run that test.
+//
+// Everything is in `namespace strata::laminae`'s own anonymous namespace: internal linkage, as upstream has it,
+// and no ODR relationship with the upstream definitions at all.
 #pragma once
 
-#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cuda_fp16.h>
@@ -22,7 +32,7 @@
 #error "STRATA_VERIFY_MAX_T comes from the build (CMakeLists.txt); undefined it would read as 0 in #if and go quiet"
 #endif
 
-namespace strata::kernels {
+namespace strata::laminae {
 namespace {
 
 constexpr int Q8K = 32;
@@ -57,16 +67,8 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
-__device__ __forceinline__ float warp_sum(float x) {
-#pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
-    }
-    return x;
-}
-
 // Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
-// #6526: on RDNA4 (gfx1200/gfx1201), __builtin_memcpy preserves align-2 semantics while letting AMDGPU lower
+// upstream 6526: on RDNA4 (gfx1200/gfx1201), __builtin_memcpy preserves align-2 semantics while letting AMDGPU lower
 // unaligned 32-bit global loads directly instead of two 16-bit loads + shift + OR. Older targets and CUDA keep
 // the pinned pair of 16-bit loads and little-endian combine.
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
@@ -114,21 +116,21 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 #endif
 }
 
-// Columns one launch takes: 8, the 0.2.7 limit, or 16 where windows are wide (window_limits.hpp: the cases 9..16 are
-// compiled only then, so an engine built with STRATA_WINDOW_MAX_T=8 has exactly the kernels it had).  A window has one
-// column per row.  The wide launches read every weight once for all their columns; running 16 columns as two 8-column
-// passes (native_mmvq below does it for more than MAX_NCOLS) reads the dense weights twice and measured slower than 8 rows.
+// Columns one launch takes upstream, and so the ceiling this layer declines above: 8, the 0.2.7 limit, or 16
+// where windows are wide (window_limits.hpp).  Above it native_mmvq.cu splits the window into chunks of its own.
 constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8;
 
 // The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
 // and `apply` runs the exact same STRATA_DP4A and scale arithmetic per activation column as `small_q8_dot`.
+// TYPE is the stable GGML type id, the one member upstream's traits do not carry; it is what the hook in
+// native_mmvq.cu passes and what wave_mmvq() switches on.
 template<typename Weight, int Qi>
 struct SmallTraits;
 
 template<>
 struct SmallTraits<Q40Block, 4> {
     using Block = Q40Block;
-    [[maybe_unused]] static constexpr int TYPE = 2;   // Q4_0, the stable GGML type id
+    static constexpr int TYPE = 2;   // Q4_0
     static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
     __device__ static int kqs(int tid) { return 2 * (tid % 2); }
     struct W { int vi0[2], vi1[2]; float d; };
@@ -158,7 +160,7 @@ struct SmallTraits<Q40Block, 4> {
 template<>
 struct SmallTraits<Q50Block, 4> {
     using Block = Q50Block;
-    [[maybe_unused]] static constexpr int TYPE = 6;   // Q5_0, the stable GGML type id
+    static constexpr int TYPE = 6;   // Q5_0
     static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
     __device__ static int kqs(int tid) { return 2 * (tid % 2); }
     struct W { int vi0[2], vi1[2]; float d; };
@@ -200,7 +202,7 @@ struct SmallTraits<Q50Block, 4> {
 template<>
 struct SmallTraits<Q80Block, 8> {
     using Block = Q80Block;
-    [[maybe_unused]] static constexpr int TYPE = 8;   // Q8_0, the stable GGML type id
+    static constexpr int TYPE = 8;   // Q8_0
     static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
     __device__ static int kqs(int tid) { return 2 * (tid % 4); }
     struct W { int v[2]; float d0; };
@@ -226,7 +228,7 @@ struct SmallTraits<Q80Block, 8> {
 template<>
 struct SmallTraits<IQ4NLBlock, 4> {
     using Block = IQ4NLBlock;
-    [[maybe_unused]] static constexpr int TYPE = 20;   // IQ4_NL, the stable GGML type id
+    static constexpr int TYPE = 20;   // IQ4_NL
     static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
     __device__ static int kqs(int tid) { return 2 * (tid % 2); }
     struct W { int2 v[2]; float dw; };
@@ -251,4 +253,4 @@ struct SmallTraits<IQ4NLBlock, 4> {
 };
 
 }  // namespace
-}  // namespace strata::kernels
+}  // namespace strata::laminae
