@@ -5317,8 +5317,9 @@ class Service:
                         return True
                     return any((g.get("util") or 0) >= 10 for g in (now.get("gpus") or ()))
                 self.engine.gpu_busy = _any_gpu_busy
-            from serve.idle_power import pause_gpu_reads_while_unloaded
-            pause_gpu_reads_while_unloaded(self)
+            with contextlib.suppress(ImportError):   # the Laminae layer: absent upstream, and then this is a no-op
+                from serve.laminae_idle_power import pause_gpu_reads_while_unloaded
+                pause_gpu_reads_while_unloaded(self)
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:

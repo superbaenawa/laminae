@@ -1774,11 +1774,9 @@ class Telemetry:
         dt = t - prev[0]
         return (c.read_bytes - prev[1]) / dt / 2**20, (c.write_bytes - prev[2]) / dt / 2**20
 
-    gpu_paused = None   # () -> bool, set by the server: true while the engine is unloaded (serve/idle_power.py)
-
     def sample(self):
         s = {}
-        if not (self.gpu_paused and self.gpu_paused()) and self.gpu.ok():
+        if self.gpu.ok():
             reads = [(i, g.read()) for i, g in self.gpus]
             g = dict(reads[0][1])
             if len(reads) > 1:
