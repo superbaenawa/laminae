@@ -106,6 +106,9 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#if STRATA_LAMINAE
+#include "strata/laminae/pcie_off.hpp"
+#endif
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -13705,48 +13708,23 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-        // --pcie-frac 0: the pool never plans a PCIe share, so the window graph leaves that path out - no flag-B
-        // wait, no staging copy, no empty launch.  A request can set a share of its own (the `pcie_frac` tuning key,
-        // below), and then the pool DOES plan one: the windows must carry the path again or the share's rows are
-        // never computed into `hit_out`.  So the choice is made again per request; Verifier::set_pcie_off destroys
-        // the graphs captured with the other shape, which costs a capture on the next window of each shape and only
-        // when the share crosses 0.
-        const bool pcie_off_blocked = [] {   // STRATA_PCIE_OFF=0 keeps the path in the graphs (A/B measurement)
-            const char* po = std::getenv("STRATA_PCIE_OFF");
-            return po != nullptr && po[0] == '0';
-        }();
-        // Returns what the windows NOW CARRY, not what was asked: a verifier that could not be changed (a prelaunched
-        // window is pending) keeps the shape it has.  The caller plans the pool's share from this return value, so a
-        // graph that still skips the path is never given a share whose rows it would not compute - that would be a
-        // silently wrong `hit_out`, the failure this whole path exists to avoid.
-        auto apply_pcie_off = [&](double frac) {
-            // off when the share rounds to no rows (pcie_num_of's rule): a share under 1/512 plans none either.
-            // device_hits_active() (set_no_pcie_share, below): the windows take the device_hits_plan branch, which
-            // carries no PCIe path at all and whose pool share is forced to 0 beside it - so `off` stays true there
-            // whatever a request asks, sparing a drop and recapture of every window graph each time a request's
-            // share crosses 0 for nothing.  (It reads false at start-up: set_no_pcie_share runs after this call.)
-            const bool off = !pcie_off_blocked &&
-                             (ver.device_hits_active() ||
-                              ((int) (frac * 256.0 + 0.5) <= 0 && !o.pcie_frac_auto && o.peer_device < 0));
-            std::string perr;
-            bool ok = ver.set_pcie_off(off, perr);
-            bool any_off = ver.pcie_off();
-            // a layer split: every stage's verifiers (and the pipelined odd windows', stage_ver_p(0, 1) == ver_b)
-            for (int st = 0; st < n_stages && n_stages > 1; ++st) {
-                ok = stage_ver(st).set_pcie_off(off, perr) && ok;
-                any_off = any_off || stage_ver(st).pcie_off();
-                if (pipe) {
-                    ok = stage_ver_p(st, 1).set_pcie_off(off, perr) && ok;
-                    any_off = any_off || stage_ver_p(st, 1).pcie_off();
-                }
-            }
-            if (!ok)   // a window was prelaunched: the graphs keep the shape they have and the next call tries again
-                std::fprintf(stderr, "strata serve: the PCIe share path could not be changed in the verify windows "
-                                     "(%s); no PCIe share is planned while they carry the other shape\n", perr.c_str());
-            return any_off;
+#if STRATA_LAMINAE
+        // --pcie-frac 0: the windows leave the PCIe share path out (laminae/pcie_off.hpp).  A request can set a
+        // share of its own (the `pcie_frac` tuning key, below) and then the pool DOES plan one, so the choice is
+        // made again per request - hence a lambda and not a one-time call.  `more`: a layer split's further
+        // stages (and the pipelined odd windows', stage_ver_p(st, 1) == ver_b at stage 0).
+        auto apply_pcie_off = [&](double frac, bool announce = false) {
+            return strata::laminae::pcie_off_apply(
+                frac, o.pcie_frac_auto, o.peer_device >= 0, ver,
+                [&](int i) -> strata::core::Verifier* {
+                    const int per = pipe ? 2 : 1;
+                    if (n_stages <= 1 || i >= n_stages * per) return nullptr;
+                    return pipe && (i & 1) ? &stage_ver_p(i / per, 1) : &stage_ver(i / per);
+                },
+                announce);
         };
-        if (apply_pcie_off(o.pcie_frac))
-            std::fprintf(stderr, "strata serve: --pcie-frac 0: the verify windows skip the PCIe share path\n");
+        apply_pcie_off(o.pcie_frac, true);
+#endif
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
@@ -21481,16 +21459,25 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
+#if STRATA_LAMINAE
             // the request's share decides the path the windows carry, as the start-up share did (see apply_pcie_off):
             // a request that asks for a PCIe share gets the path back, one that asks for none drops it again
             const bool pcie_path_off = apply_pcie_off(req_pcie_frac);   // what the windows carry, not what was asked
             drive.d.pcie_num = pcie_path_off || ver.device_hits_active()
                                    ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+#else
+            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+#endif
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
+#if STRATA_LAMINAE
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num
                                                : (pcie_path_off ? 0 : pcie_num_of(stages[(size_t) st - 1]->pcie_frac));
+#else
+                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
+                                               ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
+#endif
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the repeat / frequency / presence penalties count the tokens this reply has written, not the prompt's last
@@ -24592,18 +24579,12 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-        {   // --pcie-frac 0 on one card: the pool never plans a PCIe share, so the window graph leaves that path out
-            // (no flag-B wait, no staging copy, no empty launch).  This loop has no per-request share: one call here.
-            const char* po = std::getenv("STRATA_PCIE_OFF");   // =0 keeps the path in the graphs (A/B measurement)
-            const bool off = (int) (o.pcie_frac * 256.0 + 0.5) <= 0 && !o.pcie_frac_auto && o.layer_split.empty() &&
-                             o.peer_device < 0 && !(po != nullptr && po[0] == '0');
-            std::string perr;
-            if (!ver.set_pcie_off(off, perr)) {
-                std::fprintf(stderr, "strata generate: --pcie-frac 0: %s\n", perr.c_str());
-                return 1;
-            }
-            if (off) std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
-        }
+#if STRATA_LAMINAE
+        // --pcie-frac 0 on one card: the windows leave the PCIe share path out (laminae/pcie_off.hpp).  This loop
+        // has no per-request share, so the shape is decided once and a refusal here has no later call to retry on.
+        if (!strata::laminae::pcie_off_once(ver, o.pcie_frac, o.pcie_frac_auto, o.layer_split.empty(), o.peer_device >= 0))
+            return 1;
+#endif
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;

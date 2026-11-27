@@ -2957,7 +2957,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+#if STRATA_LAMINAE
             if (!pcie_off_) {   // with no PCIe share planned there is nothing to wait for: no flag-B wait, no staging
+#endif
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
@@ -2969,11 +2971,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
             }
+#if STRATA_LAMINAE
             }
+#endif
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            if (!pcie_off_) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+#if STRATA_LAMINAE
+            if (!pcie_off_)
+#endif
+            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -5171,9 +5178,11 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
 }
 
 bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+#if STRATA_LAMINAE
     // set_pcie_off reaches this from the request path, where the host thread is on another card's current device
     // than this verifier's (a layer split: every stage's verifier is told at once).
     const OnDevice on_device(device_);
+#endif
     dropped = 0;
     if (prelaunched_ != 0) {
         err = "verify: a prelaunched window is pending; its graph cannot be dropped";
@@ -5193,35 +5202,9 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
         }
-    // The batch layouts' window graphs are record_window's too (capture_batch), so they hold the same shape.  Their
-    // commit graphs go with them: evict_batch_graph destroys a key's window graph and its commit graph together and
-    // looks the key up in exec_bm_ only, so a commit graph left behind here is one no eviction can ever reach - it
-    // holds its VRAM for good.  stage_batch takes the pair back (capture_batch / capture_commit_batch are no-ops
-    // when the graph is there), so this costs a capture on the next window of each layout.
-    for (auto& kv : exec_bm_)
-        if (kv.second != nullptr) {
-            (void) cudaGraphExecDestroy(kv.second);
-            ++dropped;
-        }
-    exec_bm_.clear();
-    bm_used_.clear();
-    for (auto& kv : commit_bm_)
-        if (kv.second != nullptr) {
-            (void) cudaGraphExecDestroy(kv.second);
-            ++dropped;
-        }
-    commit_bm_.clear();
-    // save_bm_ / dcommit_bm_ are left alone on purpose: capture_deferred builds them outside record_window, so they
-    // carry no window shape, and batch_commit_rows needs the entry its batch_launch_rows captured.
-    (void) cudaGetLastError();
-    return true;
-}
-
-bool Verifier::set_pcie_off(bool off, std::string& err) {
-    if (off == pcie_off_) return true;
-    int dropped = 0;   // the captured graphs hold the shape this is changing
-    if (!drop_window_graphs(dropped, err)) return false;   // pcie_off_ stays with the graphs that are still there
-    pcie_off_ = off;
+#if STRATA_LAMINAE
+    lam_drop_batch_graphs(dropped);   // the batch layouts' window graphs and the commit graphs that go with them
+#endif
     return true;
 }
 
@@ -6097,24 +6080,17 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
+#if STRATA_LAMINAE
     if (commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+#else
+    if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+#endif
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
-    if (exec_[sl][T] == nullptr) {
-        // set_pcie_off dropped the graphs captured with the other shape.  capture_all runs at start-up only, so a
-        // pipelined window has no other way back: capture it again here, into the slot launched below (capture takes
-        // exec_[sel_long_][T] when ar_off_ is false, and the pipelined windows always run that variant).
-        const bool ar_was = ar_off_;
-        const int sel_was = sel_long_;
-        ar_off_ = false;
-        sel_long_ = sl;
-        const bool ok = capture(T, err);
-        ar_off_ = ar_was;
-        sel_long_ = sel_was;
-        if (!ok) return false;
-        if (exec_[sl][T] == nullptr) { err = "verify: pipelined window not prepared (capture)"; return false; }
-    }
+#if STRATA_LAMINAE
+    if (exec_[sl][T] == nullptr && !lam_recapture_window(sl, T, err)) return false;
+#endif
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;

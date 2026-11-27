@@ -1,0 +1,140 @@
+// src/laminae/verify_hooks.cpp - the Laminae layer's half of the verify windows.
+//
+// The hooks in src/core/verify.cpp are calls and nothing else; the reasoning and the state they need live here.
+// Verifier member functions may be defined in any translation unit, so this file can reach the engine's private
+// state without the upstream source carrying a line of this layer's logic (include/strata/laminae/laminae.hpp).
+//
+// What is here:
+//   - set_pcie_off and the two graph hooks it needs (the PCIe share path left out of the captured windows)
+//   - the start-up / per-request decision that drives it (include/strata/laminae/pcie_off.hpp)
+#include "strata/core/verify.hpp"
+
+#if STRATA_LAMINAE
+
+#include "strata/laminae/pcie_off.hpp"
+#include "strata/core/on_device.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace strata::core {
+
+// --pcie-frac 0: the pool plans no PCIe share, so the window graph leaves that path out - no flag-B wait, no
+// staging copy, no empty launch.  The choice is captured INTO the graphs, so changing it has to destroy the ones
+// already captured; they are taken again on the next window of each shape.  A no-op when the value does not
+// change, and a refusal (false, with `err`) while a prelaunched window is pending - pcie_off_ then stays with the
+// graphs that are still there, which is what lets the caller plan the pool's share from what the windows NOW
+// carry rather than from what it asked for.  A graph that still skips the path must never be given a share whose
+// rows it would not compute: that is a silently wrong `hit_out`, the failure this whole path exists to avoid.
+bool Verifier::set_pcie_off(bool off, std::string& err) {
+    if (off == pcie_off_) return true;
+    int dropped = 0;   // the captured graphs hold the shape this is changing
+    if (!drop_window_graphs(dropped, err)) return false;
+    pcie_off_ = off;
+    return true;
+}
+
+// drop_window_graphs's hook.  The batch layouts' window graphs are record_window's too (capture_batch), so they
+// hold the same shape.  Their commit graphs go with them: evict_batch_graph destroys a key's window graph and its
+// commit graph together and looks the key up in exec_bm_ only, so a commit graph left behind here is one no
+// eviction can ever reach - it holds its VRAM for good.  stage_batch takes the pair back (capture_batch /
+// capture_commit_batch are no-ops when the graph is there), so this costs a capture on the next window of each
+// layout.
+//
+// save_bm_ / dcommit_bm_ are left alone on purpose: capture_deferred builds them outside record_window, so they
+// carry no window shape, and batch_commit_rows needs the entry its batch_launch_rows captured.
+void Verifier::lam_drop_batch_graphs(int& dropped) {
+    for (auto& kv : exec_bm_)
+        if (kv.second != nullptr) {
+            (void) cudaGraphExecDestroy(kv.second);
+            ++dropped;
+        }
+    exec_bm_.clear();
+    bm_used_.clear();
+    for (auto& kv : commit_bm_)
+        if (kv.second != nullptr) {
+            (void) cudaGraphExecDestroy(kv.second);
+            ++dropped;
+        }
+    commit_bm_.clear();
+    (void) cudaGetLastError();
+}
+
+// pl_launch's hook.  set_pcie_off dropped the graphs captured with the other shape, and capture_all runs at
+// start-up only, so a pipelined window has no other way back: capture it again here, into the slot pl_launch is
+// about to launch (capture takes exec_[sel_long_][T] when ar_off_ is false, and the pipelined windows always run
+// that variant).
+bool Verifier::lam_recapture_window(int sl, int T, std::string& err) {
+    const bool ar_was = ar_off_;
+    const int sel_was = sel_long_;
+    ar_off_ = false;
+    sel_long_ = sl;
+    const bool ok = capture(T, err);
+    ar_off_ = ar_was;
+    sel_long_ = sel_was;
+    if (!ok) return false;
+    if (exec_[sl][T] == nullptr) {
+        err = "verify: pipelined window not prepared (capture)";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace strata::core
+
+namespace strata::laminae {
+
+namespace {
+// STRATA_PCIE_OFF=0 keeps the path in the graphs (A/B measurement)
+bool pcie_off_blocked() {
+    static const bool blocked = [] {
+        const char* po = std::getenv("STRATA_PCIE_OFF");
+        return po != nullptr && po[0] == '0';
+    }();
+    return blocked;
+}
+// off when the share rounds to no rows (pcie_num_of's rule): a share under 1/512 plans none either
+bool share_is_none(double frac, bool frac_auto, bool has_peer) {
+    return (int) (frac * 256.0 + 0.5) <= 0 && !frac_auto && !has_peer;
+}
+}  // namespace
+
+bool pcie_off_apply(double frac, bool frac_auto, bool has_peer, strata::core::Verifier& ver,
+                    const std::function<strata::core::Verifier*(int)>& more, bool announce) {
+    // device_hits_active() (set_no_pcie_share): the windows take the device_hits_plan branch, which carries no
+    // PCIe path at all and whose pool share is forced to 0 beside it - so `off` stays true there whatever a
+    // request asks, sparing a drop and recapture of every window graph each time a request's share crosses 0 for
+    // nothing.  (It reads false at start-up: set_no_pcie_share runs after the first call.)
+    const bool off = !pcie_off_blocked() && (ver.device_hits_active() || share_is_none(frac, frac_auto, has_peer));
+    std::string perr;
+    bool ok = ver.set_pcie_off(off, perr);
+    bool any_off = ver.pcie_off();
+    for (int i = 0;; ++i) {
+        strata::core::Verifier* v = more(i);
+        if (v == nullptr) break;
+        ok = v->set_pcie_off(off, perr) && ok;
+        any_off = any_off || v->pcie_off();
+    }
+    if (!ok)   // a window was prelaunched: the graphs keep the shape they have and the next call tries again
+        std::fprintf(stderr, "strata serve: the PCIe share path could not be changed in the verify windows "
+                             "(%s); no PCIe share is planned while they carry the other shape\n", perr.c_str());
+    if (announce && any_off)
+        std::fprintf(stderr, "strata serve: --pcie-frac 0: the verify windows skip the PCIe share path\n");
+    return any_off;
+}
+
+bool pcie_off_once(strata::core::Verifier& ver, double frac, bool frac_auto, bool one_card, bool has_peer) {
+    const bool off = !pcie_off_blocked() && one_card && share_is_none(frac, frac_auto, has_peer);
+    std::string perr;
+    if (!ver.set_pcie_off(off, perr)) {
+        std::fprintf(stderr, "strata generate: --pcie-frac 0: %s\n", perr.c_str());
+        return false;
+    }
+    if (off) std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
+    return true;
+}
+
+}  // namespace strata::laminae
+
+#endif  // STRATA_LAMINAE

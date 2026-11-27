@@ -27,6 +27,10 @@ endmacro()
 # the targets and the GPU section's variables are.
 macro(strata_laminae_attach)
 if(STRATA_LAMINAE)
+  # ---- the engine-side paths and the gates that pick them ----
+  if(TARGET strata_engine)
+    target_sources(strata_engine PRIVATE src/laminae/verify_hooks.cpp)
+  endif()
 endif()
 endmacro()
 
