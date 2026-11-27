@@ -12,7 +12,8 @@
 namespace strata::laminae {
 
 /// STRATA_WAIT_FUSE: the window's wait on the host flag folded into the combine above, so that launch goes too.
-/// Off by default - see the definition (src/laminae/verify_hooks.cpp).
+/// False unless the switch is on AND the device can acquire at system scope from inside a kernel - see the
+/// definition (src/laminae/verify_hooks.cpp) for why that second half is not a tuning question.
 bool wait_fuse_combine();
 
 /// The shapes the kernel takes: 10 ranks, a row that is a multiple of 4 wide, and 16-byte aligned buffers.

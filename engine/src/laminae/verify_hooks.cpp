@@ -19,6 +19,7 @@
 #include "strata/laminae/verify_notes.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -141,12 +142,45 @@ namespace strata::laminae {
 // (copy_rows_from_mapped_after, STRATA_FUSE_WAIT) as a loss on this kind of machine, every polling block reading
 // the flag over PCIe; the fused combine polls from fewer blocks and only for a token that has a CPU row, but it
 // is the same family and has to be measured on its own.
+//
+// It also needs the device to be able to ACQUIRE at system scope from inside a kernel, and that is an
+// ARCHITECTURE property, not a tuning one.  Folding the spin in replaces the acquire the command processor runs
+// at the combine's dispatch (the AQL packet's system-scope scacquire) with an in-kernel __threadfence_system().
+// On gfx10 / gfx11 those are not the same fence: __threadfence_system() lowers to `buffer_gl1_inv;
+// buffer_gl0_inv`, byte for byte what agent scope lowers to, because the ISA has no L2 invalidate and no L2
+// bypass bit (LLVM SIGfx10CacheControl::insertAcquire treats SYSTEM and AGENT alike; its volatile path says
+// outright that "there is no L2 cache coherent bypass control at the ISA level").  gfx12 added one -
+// `global_inv scope:SCOPE_SYS` - which is why verify.cpp's fuse_wait_on() enables the sibling construction
+// (copy_rows_from_mapped_after) on gfx12 only.  So the fused combine wait follows the same gate: `=1` means
+// "where a shader can acquire at system scope", and `=2` forces it on anywhere for A/B work.  Measured on
+// gfx1100 with `=1` ungated: the first multi-token window that routes a CPU expert row diverges from the unfused
+// arm (ticket 42).
+namespace {
+// true where a kernel can acquire at system scope on its own, so a host handshake may be folded into it
+bool shader_system_acquire() {
+#if defined(STRATA_USE_HIP)
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        cudaDeviceProp p;
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#else
+    return true;   // CUDA: membar.sys reaches L2
+#endif
+}
+}  // namespace
+
 bool wait_fuse_combine() {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_WAIT_FUSE");
-        return v != nullptr && v[0] == '1';
+        return v != nullptr ? std::atoi(v) : 0;
     }();
-    return on;
+    if (env <= 0) return false;
+    if (env >= 2) return true;   // forced: for A/B only, the acquire may be too weak (see above)
+    return shader_system_acquire();
 }
 
 void note_router_layer(bool batched, bool sg_ready, bool route_prior, int publish) {

@@ -14,6 +14,9 @@
 //     blocks poll the host flag across PCIe for the same parallelism over the row
 //   - a block whose token routes no CPU row does not poll at all, and the blocks that do poll only after their
 //     VRAM hit rows are loaded, so the flag's PCIe latency overlaps the reads that do not depend on it
+//
+// Folding the wait in is only sound where a shader can ACQUIRE at system scope; the caller's gate decides that
+// (src/laminae/verify_hooks.cpp, ticket 42).
 #include "strata/laminae/combine_cpu.hpp"
 
 #if STRATA_LAMINAE
