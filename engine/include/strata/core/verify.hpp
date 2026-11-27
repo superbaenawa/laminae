@@ -451,6 +451,10 @@ public:
     bool pcie_off() const { return pcie_off_; }
     void lam_drop_batch_graphs(int& dropped);                 // drop_window_graphs's hook: the batch layouts' pairs
     bool lam_recapture_window(int sl, int T, std::string& err);   // pl_launch's hook: capture a dropped window again
+    /// STRATA_ROUTE_PUBLISH: 0 off, 1 the window's rows on any miss, 2 only the tokens that route a non-resident
+    /// expert.  The values this cannot read for itself (verify.cpp's own statics) come in as arguments.
+    int lam_route_publish_mode(bool dec_batch, int n, bool has_router, int n_expert, int k, bool dev_hits,
+                               float route_prior, float resident_margin, bool doorbell_store) const;
 #endif
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp

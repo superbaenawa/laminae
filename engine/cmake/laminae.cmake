@@ -42,6 +42,11 @@ if(STRATA_LAMINAE)
     endif()
   endif()
 
+  # ---- the GPU kernels ----
+  if(TARGET strata_kernels)
+    target_sources(strata_kernels PRIVATE src/laminae/cuda/route_publish.cu)
+  endif()
+
   # ---- the engine-side paths and the gates that pick them ----
   if(TARGET strata_engine)
     target_sources(strata_engine PRIVATE src/laminae/verify_hooks.cpp)

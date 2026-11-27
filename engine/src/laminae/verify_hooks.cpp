@@ -7,12 +7,17 @@
 // What is here:
 //   - set_pcie_off and the two graph hooks it needs (the PCIe share path left out of the captured windows)
 //   - the start-up / per-request decision that drives it (include/strata/laminae/pcie_off.hpp)
+//   - the gate that decides whether a window takes the fused router publish (STRATA_ROUTE_PUBLISH)
+//   - the dispatch-stats note lines the layer's arms add a column to
 #include "strata/core/verify.hpp"
 
 #if STRATA_LAMINAE
 
 #include "strata/laminae/pcie_off.hpp"
+#include "strata/laminae/verify_notes.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/kernels/native_router.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -81,9 +86,45 @@ bool Verifier::lam_recapture_window(int sl, int T, std::string& err) {
     return true;
 }
 
+// STRATA_ROUTE_PUBLISH (opt-in, bitwise): the batched top-10 and the CPU experts' doorbell publish in ONE launch
+// (laminae/route_publish.hpp) instead of two, so the ring the pool spins on is rung a launch earlier.  1 = the
+// window's rows on any miss, as doorbell_publish_res does; 2 = only the rows of the tokens that route a
+// non-resident expert.
+//
+// Only the doorbell_publish_res arm is replaceable: the publishes that carry the routing weights (remote_opt_ /
+// always_publish_ / DOORBELL_STORE) keep their own launch, and so does every path that rewrites ids_ after the
+// router (ROUTE_PRIOR, ROUTE_RESIDENT) or plans on the device.  ROUTE_TAIL_RENORM is compatible: it writes only
+// the weights, which this arm does not publish.
+int Verifier::lam_route_publish_mode(bool dec_batch, int n, bool has_router, int n_expert, int k, bool dev_hits,
+                                     float route_prior, float resident_margin, bool doorbell_store) const {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_ROUTE_PUBLISH");
+        return v == nullptr ? 0 : std::atoi(v);
+    }();
+    if (mode <= 0) return 0;
+#if defined(STRATA_USE_HIP)
+    if (doorbell_store) return 0;
+#else
+    (void) doorbell_store;
+#endif
+    const bool take = dec_batch && n > 1 && n <= 8 && has_router && strata::kernels::native_router_enabled() &&
+                      n_expert == 512 && k == 10 && !ar_on() && !device_plan_ && !dev_hits && !remote_opt_ &&
+                      !always_publish_ && route_prior <= 0.0f && resident_margin <= 0.0f;
+    return take ? (mode >= 2 ? 2 : 1) : 0;
+}
+
 }  // namespace strata::core
 
 namespace strata::laminae {
+
+void note_router_layer(bool batched, bool sg_ready, bool route_prior, int publish) {
+    char buf[200];   // strata::dispatch::notef's own buffer and argument count; this line needs a fourth value
+    std::snprintf(buf, sizeof buf,
+                  "router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, "
+                  "route_prior=%ld, doorbell in the router launch=%ld (2 = per token)",
+                  (long) batched, (long) sg_ready, (long) route_prior, (long) publish);
+    strata::dispatch::note(buf);
+}
 
 namespace {
 // STRATA_PCIE_OFF=0 keeps the path in the graphs (A/B measurement)

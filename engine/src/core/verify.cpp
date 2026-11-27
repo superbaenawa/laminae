@@ -12,6 +12,10 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#if STRATA_LAMINAE
+#include "strata/laminae/route_publish.hpp"
+#include "strata/laminae/verify_notes.hpp"
+#endif
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -317,9 +321,6 @@ inline bool route_window_on() {
     }();
     return on;
 }
-// STRATA_ROUTE_PUBLISH (opt-in, bitwise): the batched top-10 and the CPU experts' doorbell publish in ONE launch
-// (route_publish_res) instead of two, so the ring the pool spins on is rung a launch earlier.  1 = the window's rows
-// on any miss, as doorbell_publish_res does; 2 = only the rows of the tokens that route a non-resident expert.
 // STRATA_COMBINE_CPU (opt-in, bitwise): with CPU experts, the combine reads the CPU rows from the mapped buffer and
 // the GPU's from hit_out, so copy_rows_from_mapped and moe_hit_add do not run at all (two launches a layer-group).
 // STRATA_WAIT_FUSE: and the wait_flag_ge spin folded into it (a third).  WAIT_FUSE is OFF by default on purpose -
@@ -362,10 +363,6 @@ inline bool g_wait_fuse_combine() {
     if (env <= 0) return false;
     if (env >= 2) return true;   // forced: for A/B only, the acquire may be too weak (see above)
     return shader_system_acquire();
-}
-inline int g_route_publish() {
-    static const int mode = [] { const char* v = std::getenv("STRATA_ROUTE_PUBLISH"); return v == nullptr ? 0 : std::atoi(v); }();
-    return mode;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
@@ -2690,19 +2687,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        // STRATA_ROUTE_PUBLISH: the doorbell below folded into the top-10 launch.  Only the doorbell_publish_res
-        // arm - the publishes that carry the routing weights (remote_opt_ / always_publish_ / DOORBELL_STORE) keep
-        // their own launch, and so does every path that rewrites ids_ after the router (ROUTE_PRIOR,
-        // ROUTE_RESIDENT) or plans on the device.  ROUTE_TAIL_RENORM is compatible: it writes only the weights,
-        // which this arm does not publish.
-        const bool rpub = g_route_publish() > 0 && dec_batch && n > 1 && n <= 8 && w_router != nullptr &&
-                          native_router_enabled() && NE == 512 && K == 10 && !ar_on() && !device_plan_ && !dev_hits &&
-                          !remote_opt_ && !always_publish_ && g_route_prior() <= 0.0f &&
-                          route_resident_cfg().margin <= 0.0f
-#if defined(STRATA_USE_HIP)
-                          && !g_doorbell_store
+#if STRATA_LAMINAE
+        // STRATA_ROUTE_PUBLISH: the doorbell below folded into the top-10 launch (laminae/route_publish.hpp).
+        // 0 = off, 1 = the window's rows on any miss, 2 = only the tokens that route a non-resident expert.
+        const int rpub_mode = lam_route_publish_mode(dec_batch, (int) n, w_router != nullptr, (int) NE, (int) K,
+                                                     dev_hits, g_route_prior(), route_resident_cfg().margin,
+                                                     g_doorbell_store);
+        const bool rpub = rpub_mode > 0;
 #endif
-            ;
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
@@ -2712,12 +2704,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+#if STRATA_LAMINAE
                 if (rpub)
-                    native_router_top10_publish_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm,
-                                                    hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr,
-                                                    (int) g.n_expert, N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
-                                                    g_route_publish() >= 2, cs);
+                    laminae::route_top10_publish_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm,
+                                                     hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr,
+                                                     (int) g.n_expert, N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
+                                                     rpub_mode >= 2, cs);
                 else
+#endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
@@ -2736,7 +2730,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld, doorbell in the router launch=%ld (2 = per token)", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f), (long) (rpub ? (g_route_publish() >= 2 ? 2 : 1) : 0));
+#if STRATA_LAMINAE
+        laminae::note_router_layer(dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10, sg_ready, g_route_prior() > 0.0f, rpub ? rpub_mode : 0);
+#else
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+#endif
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
@@ -2781,9 +2779,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
+#if STRATA_LAMINAE
             if (rpub) {
                 // published in the router launch above
-            } else if (remote_opt_ || always_publish_)
+            } else
+#endif
+            if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {

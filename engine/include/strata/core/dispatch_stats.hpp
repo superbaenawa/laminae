@@ -143,11 +143,11 @@ inline void kernel(Cat cat, int variant, int type, int n_in, int n_out, int ncol
     s.count(k);
 }
 inline void note(const char* text) { Stats::get().note(text); }
-inline void notef(const char* fmt, long a = 0, long b = 0, long c = 0, long d = 0) {
+inline void notef(const char* fmt, long a = 0, long b = 0, long c = 0) {
     Stats& s = Stats::get();
     if (!s.on()) return;
     char buf[200];
-    std::snprintf(buf, sizeof buf, fmt, a, b, c, d);
+    std::snprintf(buf, sizeof buf, fmt, a, b, c);
     s.note(buf);
 }
 
