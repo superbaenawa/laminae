@@ -13,6 +13,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
+#if STRATA_LAMINAE
+#include "strata/laminae/wave_supply.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #if !defined(__HIPCC__)
@@ -2397,9 +2400,18 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
+#if STRATA_LAMINAE
+// Laminae STRATA_GR_UP_THREADS (laminae/wave_supply.hpp): the block width as a parameter.  The two locals shadow the
+// file's constants so the body below is upstream's line for line; THR = Q32_THREADS is upstream's kernel.
+template <int T, int G = 1, int THR = Q32_THREADS>
+__global__ void __launch_bounds__(THR) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
+                                                           const float* __restrict__ ssg) {
+    constexpr int Q32_THREADS = THR, Q32_WARPS = THR / 32;
+#else
 template <int T, int G = 1>
 __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
+#endif
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rsS[T][HC];
     __shared__ float g[T][HC][Q32_COLS];
@@ -2542,8 +2554,18 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
+#if STRATA_LAMINAE
+// Laminae STRATA_GR_DOWN_THREADS (laminae/wave_supply.hpp): the block width as a parameter.  The two locals shadow
+// the file's constants so the body below is upstream's line for line; THR = THREADS is upstream's kernel.  The
+// staging pass stays one chunk a thread either way (Q8_KC / 4 = 160 <= 256), so a thread holds the same column and
+// the same square, and the warps past the staging ones add an exact 0.0f to the ssg sum.
+template <int T, int RPW = Q8_RPW, bool PFS = false, int THR = THREADS>
+__global__ void __launch_bounds__(THR) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr int THREADS = THR, WARPS = THR / 32;
+#else
 template <int T, int RPW = Q8_RPW, bool PFS = false>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+#endif
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
@@ -4009,6 +4031,23 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#if STRATA_LAMINAE
+    // Laminae STRATA_GR_DOWN_RPW / STRATA_GR_DOWN_THREADS (laminae/wave_supply.hpp): the rows a warp and the block
+    // width of the PFS read.  Rows a warp move the block count, and with it how many times the 23,040 B staging chunk
+    // of a column is re-read; the block width moves the waves at a fixed block count.  Neither paid here (see the
+    // header); they stay as the instrument.  Unset, both return upstream's and the upstream launch below runs.
+    if (const int lrpw = laminae::gr_down_rpw(), lthr = laminae::gr_down_threads();
+        ts && pfs && (lrpw != Q8_RPW || lthr != THREADS)) {
+#define LAMINAE_GR_DOWN(R, W) gr_down_q8_fast_kernel<T, R, true, W><<<dim3(LR / ((W) / 32 * (R)) + 1, Q8_NKC), W, 0, st>>>(m, part, ssg)
+        if (lthr == 512) {
+            if (lrpw == 1) LAMINAE_GR_DOWN(1, 512);
+            else if (lrpw == 2) LAMINAE_GR_DOWN(2, 512);
+            else LAMINAE_GR_DOWN(4, 512);
+        } else if (lrpw == 1) LAMINAE_GR_DOWN(1, 256);
+        else LAMINAE_GR_DOWN(2, 256);
+#undef LAMINAE_GR_DOWN
+    } else
+#endif
     if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else if (ts) {
 #if !defined(__HIPCC__)
@@ -4024,6 +4063,18 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
+#if STRATA_LAMINAE
+        // Laminae STRATA_GR_UP_THREADS=1024 (laminae/wave_supply.hpp): the same 80 blocks at 32 warps x 4 rows, which
+        // halves the per-block prologue; -1.3 to -1.5% of the decode window's GPU wait, and the one switch of this file
+        // that laminae.env sets.  A row group (STRATA_GR_Q32_G) cannot exceed the 4 rows a warp holds here, so 8 runs
+        // as 4; unset, the upstream launches below run.
+        if (laminae::gr_up_q32_threads() == 1024) {
+            if (upg == 2) gr_up_q8_q32_kernel<T, 2, 1024><<<Q32_BLOCKS, 1024, 0, st>>>(m, part, ssg);
+            else if (upg >= 4) gr_up_q8_q32_kernel<T, 4, 1024><<<Q32_BLOCKS, 1024, 0, st>>>(m, part, ssg);
+            else gr_up_q8_q32_kernel<T, 1, 1024><<<Q32_BLOCKS, 1024, 0, st>>>(m, part, ssg);
+            return;
+        }
+#endif
         if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 4) gr_up_q8_q32_kernel<T, 4><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 8) gr_up_q8_q32_kernel<T, 8><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);

@@ -4,6 +4,9 @@
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
+#if STRATA_LAMINAE
+#include "strata/laminae/wave_supply.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -315,6 +318,24 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+#if STRATA_LAMINAE
+    // Laminae STRATA_MMVF_RPB (laminae/wave_supply.hpp): the tsum kernels at 1 or 2 rows a block, which multiplies the
+    // activation read this parameter exists to amortize (see above the kernel) by 2 or 4.  An instrument, not a tuning:
+    // a known multiple of the work is how the kernel's share of the window is read off.  Each output's thread walk and
+    // both reductions are the 4-row kernel's; unset, it returns 4 and the upstream launches below run.
+    if (const int rpb = laminae::mmvf_rows_rpb(n_out); ts && rpb != RPB) {
+        const unsigned nbr = (unsigned) ((n_out + rpb - 1) / rpb);
+#define LAMINAE_ROWS(R) \
+        if (w_aux != nullptr) { \
+            if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, R, true, true><<<nbr + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); \
+            else bf16_f32_mmvf_rows_kernel<B, 8, R, true, true><<<nbr + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); \
+        } else if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, R, true><<<nbr, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); \
+        else bf16_f32_mmvf_rows_kernel<B, 8, R, true><<<nbr, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+        if (rpb == 1) { LAMINAE_ROWS(1) } else { LAMINAE_ROWS(2) }
+#undef LAMINAE_ROWS
+        return;
+    }
+#endif
     if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + one aux row block
 #define S26_AUX(TSV) \
         if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, TSV, true><<<nb + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); \

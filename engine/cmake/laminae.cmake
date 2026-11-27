@@ -50,7 +50,8 @@ if(STRATA_LAMINAE)
     target_sources(strata_kernels PRIVATE
                    src/laminae/cuda/route_publish.cu
                    src/laminae/cuda/combine_cpu.cu
-                   src/laminae/cuda/wave_mmvq.cu)
+                   src/laminae/cuda/wave_mmvq.cu
+                   src/laminae/wave_supply.cpp)
   endif()
 
   # ---- the engine-side paths and the gates that pick them ----
