@@ -1,4 +1,4 @@
-// src/kernels/mmvq_wave_parity.cpp - STRATA_RDNA_MMVQ_WAVE=3 (the exact wavefront-per-row layout), tested bitwise
+// src/laminae/tests/wave_mmvq_parity.cpp - STRATA_RDNA_MMVQ_WAVE=3 (the exact wavefront-per-row layout), tested bitwise
 // against the layout the engine runs with the switch off.  RDNA (STRATA_ENABLE_HIP) only; synthetic, no model.
 //
 //     build/mmvq_wave_parity --mode 0 --dump ref.bin        # the reference arm, dumped
@@ -6,8 +6,8 @@
 //     build/mmvq_wave_parity --mode 2 --ref ref.bin --expect screen
 //     build/mmvq_wave_parity --mode 1 --ref ref.bin --expect differ
 //
-// WHAT IT COMPARES.  Not "a reference": two named kernels, one from native_mmvq.cu and one from the layer in
-// rdna_wave_mmvq.cu, on the same weights and the same Q8_1 activation bytes.
+// WHAT IT COMPARES.  Not "a reference": two named kernels, one from the upstream native_mmvq.cu and one from
+// the layer in src/laminae/cuda/wave_mmvq.cu, on the same weights and the same Q8_1 activation bytes.
 //
 //   reference arm (--mode 0, STRATA_RDNA_MMVQ_WAVE=0, the switch off):
 //       ncols == 1 : native_small_mmvq_kernel<Weight, Qi, SmallK>      (small_mmvq's own one-column launch)
@@ -17,14 +17,17 @@
 //                    each row of the ROWS = 2 kernel keeps its own partial sums and its own reduction, which is
 //                    what native_mmvq.cu states makes a row's value independent of its neighbour.
 //   arm under test (--mode 3):
-//       rdna_wave_exact_kernel<SmallTraits<Weight, Qi>, NCOLS>  (rdna_wave_mmvq.cu), on the shapes that layer's
-//       own screen admits.  Both arms read SmallTraits from native_mmvq_small.cuh, so the arithmetic under
-//       comparison has ONE definition and this is not a comparison of two transcriptions of it.
+//       wave_exact_kernel<SmallTraits<Weight, Qi>, NCOLS>  (src/laminae/cuda/wave_mmvq.cu), on the shapes that
+//       layer's own screen admits.  The two arms read SmallTraits from DIFFERENT files - upstream's from inside
+//       native_mmvq.cu, the layer's from src/laminae/cuda/wave_mmvq_small.cuh, which transcribes it so that the
+//       hook into the upstream file can stay one call.  That is what this test is for and not a weakness of it:
+//       a transcription is the thing that can drift at a rebase, and a bitwise comparison of the two kernels'
+//       outputs is what says it has not.
 //   controls (--mode 2 and --mode 1):
-//       rdna_wave_kernel<SmallTraits<Weight, Qi>, NCOLS, 1> - the NON-exact wavefront-per-row kernel, on the
+//       wave_kernel<SmallTraits<Weight, Qi>, NCOLS, 1> - the NON-exact wavefront-per-row kernel, on the
 //       screened shapes (mode 2) or on every shape (mode 1).
 //
-// WHY A SECOND PROCESS.  mode() in rdna_wave_mmvq.cu is a function-local `static const`: it reads
+// WHY A SECOND PROCESS.  mode() in src/laminae/cuda/wave_mmvq.cu is a function-local `static const`: it reads
 // STRATA_RDNA_MMVQ_WAVE once, at the first 32-element native_mmvq call, and keeps it.  One process therefore runs
 // ONE mode, by design (the comment there says why the read is deferred to first use: the per-architecture default
 // table lands in the environment after this translation unit's statics run).  So the reference arm dumps every
@@ -39,7 +42,7 @@
 // shape screen as mode 3 with the non-exact kernel, so it must differ exactly on the shapes the screen admits and
 // match on the shapes it rejects; mode 1 lifts the screen, so it must differ on every shape, which shows the
 // rejected shapes are quiet under mode 2 because of the screen and not because the layout happens not to matter
-// there.  The grouping that makes them differ: rdna_wave_kernel strides WARP / F::T = 64 / Qi blocks per lane
+// there.  The grouping that makes them differ: wave_kernel strides WARP / F::T = 64 / Qi blocks per lane
 // where the generic layout strides F::BPI = 256 / Qi over 128 threads, so the partial sums are bundled
 // differently whenever n_in / 32 exceeds 64 / Qi - every shape below does.
 //
@@ -99,7 +102,7 @@ void clear_env(const char* name) {
 
 // Fixed in main before the first native_mmvq call, so both arms see the same values whatever the harness or a
 // per-architecture default table would have set.  Every one of these is read through a function-local static or
-// at call time in native_mmvq.cu / rdna_mmvq.cu / rdna_wave_mmvq.cu, so setting them here is in time; the one
+// at call time in native_mmvq.cu / rdna_mmvq.cu / wave_mmvq.cu, so setting them here is in time; the one
 // namespace-scope read in those files (g_wave_off) is native_mmvq.cu's gfx906 arm, which this is not built for.
 void fix_environment(const char* wave_mode, int tsum, bool rows1) {
     set_env("STRATA_RDNA_MMVQ_WAVE", wave_mode);   // the switch under test
@@ -161,7 +164,7 @@ const Format FORMATS[] = {
 
 // The layer's screen for modes 2 and 3 admits a shape when
 //     n_in <= 1024 || (n_in <= 2560 && n_out >= 1024)
-// (rdna_wave_mmvq.cu, shape_admitted, read by rdna_wave_mmvq before it dispatches on the type).  The table
+// (src/laminae/cuda/wave_mmvq.cu, shape_admitted, read by wave_mmvq before it dispatches on the type).  The table
 // below carries shapes on BOTH sides of it: the admitted ones are where mode 3's bit-exactness has to hold, the
 // rejected ones are the control group that must keep the layout they had.  Restated here on purpose - a test
 // states its own expectation rather than asking the code under test what it expects.
@@ -277,7 +280,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // BEFORE any native_mmvq call: rdna_wave_mmvq.cu's mode() and the rest read the environment at first use.
+    // BEFORE any native_mmvq call: wave_mmvq.cu's mode() and the rest read the environment at first use.
     fix_environment(mode, tsum, rows1);
     std::printf("mmvq_wave_parity: STRATA_RDNA_MMVQ_WAVE=%s, %s, verify window %d columns\n", mode,
                 ref_path ? ("comparing against " + std::string(ref_path) + ", expecting " + expect).c_str()
@@ -553,7 +556,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (expect == "same")
-        std::printf("mmvq_wave_parity: ok. Every output of rdna_wave_exact_kernel is bitwise the generic "
+        std::printf("mmvq_wave_parity: ok. Every output of wave_exact_kernel is bitwise the generic "
                     "exact layout's, over %d formats x %d shapes x %d column counts.\n",
                     (int) (sizeof FORMATS / sizeof FORMATS[0]), (int) (sizeof SHAPES / sizeof SHAPES[0]), MAX_T);
     else if (expect == "screen")

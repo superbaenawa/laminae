@@ -64,5 +64,43 @@ endmacro()
 # fixtures, and the _strata_gpu_* variables that section sets).
 macro(strata_laminae_tests)
 if(STRATA_LAMINAE AND STRATA_BUILD_TESTS)
+  # STRATA_RDNA_MMVQ_WAVE=3 (src/laminae/cuda/wave_mmvq.cu's wave_exact_kernel), bitwise against the layout the switch-off
+  # engine runs (synthetic, GPU, no model).  mmvq_multi_parity cannot check this: with the wave arm on, BOTH of its
+  # arms run the wave kernel, so its comparison has no power there - the same structural hole its gfx906 branch
+  # names.  RDNA only; the kernel exists in no other arm.
+  #
+  # That layer's mode() reads the switch once per process (a function-local static), so the arms are separate:
+  # the dump test is a ctest FIXTURE that writes every output of the switch-off arm, and the three tests that require
+  # it read that dump back and compare in their own address space.  The dump goes in the BUILD directory; the source
+  # tree is not touched.  Every other environment variable that steers this path is fixed by the binary itself (see
+  # the file header), so nothing here needs an ENVIRONMENT property.
+  if(STRATA_ENABLE_HIP)
+    set_source_files_properties(src/laminae/tests/wave_mmvq_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(mmvq_wave_parity src/laminae/tests/wave_mmvq_parity.cpp)
+    target_include_directories(mmvq_wave_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mmvq_wave_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    set(_wave_ref "${CMAKE_CURRENT_BINARY_DIR}/mmvq_wave_ref.bin")
+    add_test(NAME mmvq_wave_parity_dump COMMAND mmvq_wave_parity --mode 0 --dump ${_wave_ref})
+    set_tests_properties(mmvq_wave_parity_dump PROPERTIES FIXTURES_SETUP mmvq_wave_ref TIMEOUT 900)
+    # the adoption gate: every output of the exact kernel is the generic exact layout's, bit for bit
+    add_test(NAME mmvq_wave_parity COMMAND mmvq_wave_parity --mode 3 --ref ${_wave_ref} --expect same)
+    # the controls that keep that pass from being vacuous: the non-exact wavefront kernel must differ exactly where
+    # small_mmvq's shape screen admits it (mode 2), and everywhere once the screen is lifted (mode 1)
+    add_test(NAME mmvq_wave_parity_screen COMMAND mmvq_wave_parity --mode 2 --ref ${_wave_ref} --expect screen)
+    add_test(NAME mmvq_wave_parity_noscreen COMMAND mmvq_wave_parity --mode 1 --ref ${_wave_ref} --expect differ)
+    set_tests_properties(mmvq_wave_parity mmvq_wave_parity_screen mmvq_wave_parity_noscreen
+                         PROPERTIES FIXTURES_REQUIRED mmvq_wave_ref TIMEOUT 900)
+    # the same gate with the generic tail reduced by warp_sum rather than s26ts::tsum, which the exact kernel uses
+    # unconditionally: STRATA_TSUM=1 is a gfx1100 default, so the pair above checks the operational configuration and
+    # this pair checks the tsum-vs-butterfly equality the port leans on.  Its own dump: the arms of a comparison may
+    # differ in STRATA_RDNA_MMVQ_WAVE and in nothing else, and the binary refuses a dump made with other settings.
+    set(_wave_ref_ws "${CMAKE_CURRENT_BINARY_DIR}/mmvq_wave_ref_warpsum.bin")
+    add_test(NAME mmvq_wave_parity_warpsum_dump
+             COMMAND mmvq_wave_parity --mode 0 --tsum 0 --rows1 --dump ${_wave_ref_ws})
+    set_tests_properties(mmvq_wave_parity_warpsum_dump PROPERTIES FIXTURES_SETUP mmvq_wave_ref_warpsum TIMEOUT 900)
+    add_test(NAME mmvq_wave_parity_warpsum
+             COMMAND mmvq_wave_parity --mode 3 --tsum 0 --rows1 --ref ${_wave_ref_ws} --expect same)
+    set_tests_properties(mmvq_wave_parity_warpsum PROPERTIES FIXTURES_REQUIRED mmvq_wave_ref_warpsum TIMEOUT 900)
+  endif()
 endif()
 endmacro()
