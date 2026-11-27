@@ -1,4 +1,4 @@
-# Laminae engine argv (after --serve), as launched by control 0.1.66 serve/server.py with preset "UP 256K" + user_args --draft-conf 0.5 --draft-model <san-digital pack>.
+# Laminae engine argv (after --serve), as launched by control 0.1.66 (unchanged under control 0.1.69, checked 2026-11-27) serve/server.py with preset "UP 256K" + user_args --draft-conf 0.5 --draft-model <san-digital pack>.
 # --draft-model must go through user_args: control rewrites it otherwise (see README, Drafter).
 # Paths are this machine's (RX 7900 XTX box). Captured 2026-11-25 from the ticket 16 P2 run (pp/p2_P2_1.ps).
 --pack <data>/packs/iq3_s
