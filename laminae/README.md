@@ -20,6 +20,7 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 | 8 | Add a bitwise parity test for STRATA_RDNA_MMVQ_WAVE | `21/05` | test (`mmvq_wave_parity`) |
 | 9 | Let an idle AMD card runtime-suspend while the engine is unloaded | `25/01` | control (with `idle_unload_s`) |
 | 10 | Create the DFlash2 fork stream only when the fork runs | `28/20` | (with `STRATA_DF2_PRIO=1`) |
+| 11 | Fold the combine wait in only where a shader can acquire at system scope | `42/06` | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) |
 
 ## Configuration
 
