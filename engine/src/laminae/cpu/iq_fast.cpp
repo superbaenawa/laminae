@@ -771,6 +771,42 @@ inline __m512i iq2s_scales(const block_iq2_s& x) {
                                                    _mm256_set1_epi16(1)));
 }
 
+// Byte layout of a superblock pair's 64 lookups (gate g, up u; lane j = 0..3, byte k = 0..15 of the lane):
+//   k < 8:  gate entry 2j + (k >> 2) + 8 (k & 3)        k >= 8: up entry 2j + ((k - 8) >> 2) + 8 ((k - 8) & 3)
+// so that vpunpcklbw / vpunpckhbw of the two looked-up code planes give, per row, the 16-bit entry of group q + 8w
+// at word w of qword q, and vpmultishiftqb reads chunk p's 64 codes straight from word p of every qword (no gather).
+// Constants of the compiler (constexpr), not filled at start.
+struct Iq2sCtl {
+    uint8_t perm[64];       // vpermt2b: the pair's grid bytes (table 1 = gate qs, table 2 = up qs) into that layout
+    uint8_t qh_rot[64];     // vpmultishiftqb over (qh_g, qh_u) qwords: group e's two qh bits to bits 1-2
+    uint8_t codes[4][64];   // vpmultishiftqb: chunk p = word p of each qword, code j at bits 16p + 2j
+    uint8_t scales[4][64];  // vpshufb over the 16 scale bytes (broadcast to the lanes): chunk p's 32 int16 scale lanes
+    constexpr Iq2sCtl() : perm{}, qh_rot{}, codes{}, scales{} {
+        for (int b = 0; b < 64; ++b) {
+            const int j = b >> 4, k = b & 15, kk = k & 7;
+            const int e = 2 * j + (kk >> 2) + 8 * (kk & 3);
+            perm[b] = (uint8_t) ((k < 8 ? 0 : 64) + e);
+            qh_rot[b] = (uint8_t) ((2 * e - 1) & 63);
+        }
+        for (int p = 0; p < 4; ++p)
+            for (int b = 0; b < 64; ++b) {
+                codes[p][b] = (uint8_t) (16 * p + 2 * (b & 7));
+                scales[p][b] = (uint8_t) ((b & 1) ? 0x80 : 4 * p + (b >> 4));   // word lanes 8j..8j+7 take scale 4p + j
+            }
+    }
+};
+
+// the 16 scales (2 * nibble + 1) of a superblock as bytes 0..15, in every 128-bit lane (vpshufb source)
+inline __m512i iq2s_scale_bytes(const block_iq2_s& x) {
+    uint64_t sc8;
+    std::memcpy(&sc8, x.scales, 8);
+    const __m128i sb = _mm_cvtsi64_si128((long long) sc8);
+    const __m128i lo = _mm_and_si128(sb, _mm_set1_epi8(0xf)), hi = _mm_and_si128(_mm_srli_epi16(sb, 4), _mm_set1_epi8(0xf));
+    const __m128i s = _mm_unpacklo_epi8(lo, hi);
+    return _mm512_broadcast_i32x4(_mm_or_si128(_mm_add_epi8(s, s), _mm_set1_epi8(1)));
+}
+alignas(64) constexpr Iq2sCtl iq2s_ctl;
+
 // gate . a and up . a of one row pair, ggml's order
 inline void iq2s_pair_1t(const uint8_t* grow, const uint8_t* urow, int nb, const block_q8_K* y, float& go, float& uo) {
     const Iq2sPlanes& P = iq2s_planes();
@@ -852,61 +888,91 @@ inline void iq2s_pair_1t(const uint8_t* grow, const uint8_t* urow, int nb, const
 #undef STRATA_IQ2S_SPLIT
 #undef STRATA_IQ2S_BLOCK
 #else
-    // GCC / Clang: the same two-superblock pass with the lookups in a lambda over register arrays (Zen 4, GCC 15.2: this
-    // form 147 us per expert against 152 for the MSVC form, pool -1.5..2.5%; both give the same bits)
-    // the code lookup of superblocks i and i + 1 (both rows) in one pass over the eight tables: 128 lookups, the
-    // tables loaded once; vpermt2b merged into the index register (lanes of other tables keep their index)
-    __m512i Ls[2], Hs[2];
-    auto lookup = [&](int i0, int cnt) {
-        __m512i i7[2], h3[2];
-        for (int j = 0; j < cnt; ++j) {
-            const __m512i ig = iq2s_idx(xg[i0 + j]), iu = iq2s_idx(xu[i0 + j]);
-            i7[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtepi16_epi8(_mm512_and_si512(ig, m7f))),
-                                       _mm512_cvtepi16_epi8(_mm512_and_si512(iu, m7f)), 1);
-            h3[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtepi16_epi8(_mm512_srli_epi16(ig, 7))),
-                                       _mm512_cvtepi16_epi8(_mm512_srli_epi16(iu, 7)), 1);
-            Ls[j] = i7[j];
-            Hs[j] = i7[j];
-        }
-        for (int k = 0; k < 8; ++k) {
-            const __m512i la = _mm512_load_si512(P.lo + 128 * k), lb = _mm512_load_si512(P.lo + 128 * k + 64);
-            const __m512i ha = _mm512_load_si512(P.hi + 128 * k), hb = _mm512_load_si512(P.hi + 128 * k + 64);
-            const __m512i kk = _mm512_set1_epi8((char) k);
-            for (int j = 0; j < cnt; ++j) {
-                const __mmask64 m = _mm512_cmpeq_epi8_mask(h3[j], kk);
-                Ls[j] = _mm512_mask2_permutex2var_epi8(la, Ls[j], m, lb);
-                Hs[j] = _mm512_mask2_permutex2var_epi8(ha, Hs[j], m, hb);
-            }
-        }
-    };
-    for (int i = 0; i < nb; ++i) {
-        const int j = i & 1;
-        if (j == 0) lookup(i, i + 1 < nb ? 2 : 1);
-        const __m512i L = Ls[j], H = Hs[j];
-        const float dg = GGML_CPU_FP16_TO_FP32_LOCAL(xg[i].d) * y[i].d;
-        const float du = GGML_CPU_FP16_TO_FP32_LOCAL(xu[i].d) * y[i].d;
-        const __m512i scg = iq2s_scales(xg[i]), scu = iq2s_scales(xu[i]);
-        const uint8_t* sgn_g = xg[i].qs + QK_K / 8;
-        const uint8_t* sgn_u = xu[i].qs + QK_K / 8;
-        __m512i ag = _mm512_setzero_si512(), au = _mm512_setzero_si512();
-        for (int p = 0; p < 4; ++p) {
-            const __m512i q8 = _mm512_loadu_si512((const void*) (y[i].qs + 64 * p));
-            const __m512i sidx = _mm512_load_si512(sc_idx_b[p]);
-            uint64_t sg, su;
-            std::memcpy(&sg, sgn_g + 8 * p, 8);
-            std::memcpy(&su, sgn_u + 8 * p, 8);
-            const __m512i wg = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_multishift_epi64_epi8(shifts,
-                                   _mm512_permutex2var_epi8(L, _mm512_load_si512(ex_b[p]), H)), m3));
-            const __m512i wu = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_multishift_epi64_epi8(shifts,
-                                   _mm512_permutex2var_epi8(L, _mm512_load_si512(ex_b[4 + p]), H)), m3));
-            const __m512i dg8 = _mm512_maddubs_epi16(wg, _mm512_mask_sub_epi8(q8, (__mmask64) sg, _mm512_setzero_si512(), q8));
-            const __m512i du8 = _mm512_maddubs_epi16(wu, _mm512_mask_sub_epi8(q8, (__mmask64) su, _mm512_setzero_si512(), q8));
-            ag = _mm512_add_epi32(ag, _mm512_madd_epi16(dg8, _mm512_permutexvar_epi16(sidx, scg)));
-            au = _mm512_add_epi32(au, _mm512_madd_epi16(du8, _mm512_permutexvar_epi16(sidx, scu)));
-        }
-        accg = _mm256_fmadd_ps(_mm256_set1_ps(dg), _mm256_cvtepi32_ps(_mm256_add_epi32(_mm512_castsi512_si256(ag), _mm512_extracti64x4_epi64(ag, 1))), accg);
-        accu = _mm256_fmadd_ps(_mm256_set1_ps(du), _mm256_cvtepi32_ps(_mm256_add_epi32(_mm512_castsi512_si256(au), _mm512_extracti64x4_epi64(au, 1))), accu);
+    // GCC / Clang: the eight tables are walked once per batch of superblocks (128 lookups a batch), the indices built
+    // as bytes in the Iq2sCtl layout: one vpermt2b over the pair's grid bytes (bit 7 stays - vpermt2b reads bits 0-6),
+    // the slice (bits 7-9 of ggml's index) from vpmultishiftqb over the qh qwords and bit 7 of the grid byte.
+    // Named registers, no array and no lambda: with `Ls[j]`/`Hs[j]` GCC 15 put the batch's two code planes on the
+    // stack and read them back through a runtime `j` (four 64-byte stores and two indexed loads a batch) - the same
+    // reason the MSVC branch above is written this way.
+    const __m512i m6 = _mm512_set1_epi8(6), m1 = _mm512_set1_epi8(1);
+    // the pair's 64 grid bytes in the Iq2sCtl layout (v_) and their 8-slice selector (h3_)
+#define STRATA_IQ2S_IDX(i_, v_, h3_) \
+    { \
+        const int ii = (i_); \
+        v_ = _mm512_permutex2var_epi8(_mm512_loadu_si512((const void*) xg[ii].qs), _mm512_load_si512(iq2s_ctl.perm), \
+                                      _mm512_loadu_si512((const void*) xu[ii].qs)); \
+        const __m128i qh2 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*) xg[ii].qh), \
+                                               _mm_loadl_epi64((const __m128i*) xu[ii].qh)); \
+        const __m512i ms = _mm512_multishift_epi64_epi8(_mm512_load_si512(iq2s_ctl.qh_rot), _mm512_broadcast_i32x4(qh2)); \
+        /* slice = (qh bits << 1) | grid bit 7:  (ms & 6) | (v >> 7 & 1) */ \
+        h3_ = _mm512_ternarylogic_epi32(_mm512_and_si512(ms, m6), _mm512_srli_epi16(v_, 7), m1, 0xF8); \
     }
+    // one superblock's two code planes take slice k's 128 bytes
+#define STRATA_IQ2S_ROW(L_, H_, h3_) \
+    { \
+        const __mmask64 m = _mm512_cmpeq_epi8_mask(h3_, kk); \
+        L_ = _mm512_mask2_permutex2var_epi8(la, L_, m, lb); \
+        H_ = _mm512_mask2_permutex2var_epi8(ha, H_, m, hb); \
+    }
+    // the eight slices, loaded once for every row of the batch
+#define STRATA_IQ2S_PASS(...) \
+    for (int k = 0; k < 8; ++k) { \
+        const __m512i la = _mm512_load_si512(P.lo + 128 * k), lb = _mm512_load_si512(P.lo + 128 * k + 64); \
+        const __m512i ha = _mm512_load_si512(P.hi + 128 * k), hb = _mm512_load_si512(P.hi + 128 * k + 64); \
+        const __m512i kk = _mm512_set1_epi8((char) k); \
+        __VA_ARGS__ \
+    }
+#define STRATA_IQ2S_ARITH(i_, L_, H_) \
+    { \
+        const int ii = (i_); \
+        /* the rows' 16-bit entries: word w of qword q = group q + 8w (gate from the lanes' low halves, up from the high) */ \
+        const __m512i eg = _mm512_unpacklo_epi8(L_, H_), eu = _mm512_unpackhi_epi8(L_, H_); \
+        const float dg = GGML_CPU_FP16_TO_FP32_LOCAL(xg[ii].d) * y[ii].d; \
+        const float du = GGML_CPU_FP16_TO_FP32_LOCAL(xu[ii].d) * y[ii].d; \
+        const __m512i sbg = iq2s_scale_bytes(xg[ii]), sbu = iq2s_scale_bytes(xu[ii]); \
+        const uint8_t* sgn_g = xg[ii].qs + QK_K / 8; \
+        const uint8_t* sgn_u = xu[ii].qs + QK_K / 8; \
+        __m512i ag = _mm512_setzero_si512(), au = _mm512_setzero_si512(); \
+        for (int p = 0; p < 4; ++p) { \
+            const __m512i q8 = _mm512_loadu_si512((const void*) (y[ii].qs + 64 * p)); \
+            const __m512i sp = _mm512_load_si512(iq2s_ctl.scales[p]);   /* in-lane vpshufb instead of vpermw */ \
+            const __m512i cp = _mm512_load_si512(iq2s_ctl.codes[p]); \
+            uint64_t sg, su; \
+            std::memcpy(&sg, sgn_g + 8 * p, 8); \
+            std::memcpy(&su, sgn_u + 8 * p, 8); \
+            const __m512i wg = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_multishift_epi64_epi8(cp, eg), m3)); \
+            const __m512i wu = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_multishift_epi64_epi8(cp, eu), m3)); \
+            const __m512i dg8 = _mm512_maddubs_epi16(wg, _mm512_mask_sub_epi8(q8, (__mmask64) sg, _mm512_setzero_si512(), q8)); \
+            const __m512i du8 = _mm512_maddubs_epi16(wu, _mm512_mask_sub_epi8(q8, (__mmask64) su, _mm512_setzero_si512(), q8)); \
+            /* vpdpwssd: ggml's madd and the add in one (the same int32 lane sums - integers, no saturation: |dg8| <= 11008, */ \
+            /* scale <= 31, four chunks) */ \
+            ag = _mm512_dpwssd_epi32(ag, dg8, _mm512_shuffle_epi8(sbg, sp)); \
+            au = _mm512_dpwssd_epi32(au, du8, _mm512_shuffle_epi8(sbu, sp)); \
+        } \
+        accg = _mm256_fmadd_ps(_mm256_set1_ps(dg), _mm256_cvtepi32_ps(_mm256_add_epi32(_mm512_castsi512_si256(ag), _mm512_extracti64x4_epi64(ag, 1))), accg); \
+        accu = _mm256_fmadd_ps(_mm256_set1_ps(du), _mm256_cvtepi32_ps(_mm256_add_epi32(_mm512_castsi512_si256(au), _mm512_extracti64x4_epi64(au, 1))), accu); \
+    }
+    int i = 0;
+    for (; i + 2 <= nb; i += 2) {
+        __m512i v0, h30, v1, h31;
+        STRATA_IQ2S_IDX(i, v0, h30)
+        STRATA_IQ2S_IDX(i + 1, v1, h31)
+        __m512i L0 = v0, H0 = v0, L1 = v1, H1 = v1;
+        STRATA_IQ2S_PASS(STRATA_IQ2S_ROW(L0, H0, h30) STRATA_IQ2S_ROW(L1, H1, h31))
+        STRATA_IQ2S_ARITH(i, L0, H0)
+        STRATA_IQ2S_ARITH(i + 1, L1, H1)
+    }
+    for (; i < nb; ++i) {
+        __m512i v0, h30;
+        STRATA_IQ2S_IDX(i, v0, h30)
+        __m512i L0 = v0, H0 = v0;
+        STRATA_IQ2S_PASS(STRATA_IQ2S_ROW(L0, H0, h30))
+        STRATA_IQ2S_ARITH(i, L0, H0)
+    }
+#undef STRATA_IQ2S_IDX
+#undef STRATA_IQ2S_ROW
+#undef STRATA_IQ2S_PASS
+#undef STRATA_IQ2S_ARITH
 #endif
     go = 0.125f * iq2s_hsum8(accg);
     uo = 0.125f * iq2s_hsum8(accu);
