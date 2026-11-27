@@ -1,0 +1,38 @@
+# cmake/laminae.cmake - the Laminae layer (src/laminae): this fork's opt-in kernels and paths.
+#
+# Everything this fork adds to the engine lives under src/laminae / include/strata/laminae and is compiled only
+# when STRATA_LAMINAE is ON.  The upstream sources carry nothing but short `#if STRATA_LAMINAE` hook calls, so
+# -DSTRATA_LAMINAE=OFF produces the upstream translation units character for character (the hooks preprocess
+# away) and the layer's objects are never built.  That is what makes a rebase a hook-sized merge instead of a
+# file-sized one, and it is checkable: preprocess an upstream source in both trees and diff the output.
+#
+# The layer is for the CUDA / HIP engine.  The Metal and SYCL builds are separate CMake projects that never
+# define STRATA_LAMINAE, so they compile the upstream sources as they are and need no stubs for its entry
+# points.
+option(STRATA_LAMINAE "Build the Laminae layer (src/laminae): this fork's opt-in kernels and paths" ON)
+
+# The option's compile definition, set before any target is created so every translation unit of this project
+# sees the same value: the hooks sit in upstream sources that belong to several targets (strata_engine,
+# strata_kernels, strata_kernels_cpu).
+macro(strata_laminae_options)
+  if(STRATA_LAMINAE)
+    add_compile_definitions(STRATA_LAMINAE=1)
+    message(STATUS "Strata: Laminae layer ON (src/laminae)")
+  else()
+    message(STATUS "Strata: Laminae layer OFF - upstream sources only")
+  endif()
+endmacro()
+
+# The layer's sources and their per-file flags.  A macro, not a function: it runs in the caller's scope, where
+# the targets and the GPU section's variables are.
+macro(strata_laminae_attach)
+if(STRATA_LAMINAE)
+endif()
+endmacro()
+
+# The layer's tests.  Separate from the sources because they have to follow the GPU section's own tests (ctest
+# fixtures, and the _strata_gpu_* variables that section sets).
+macro(strata_laminae_tests)
+if(STRATA_LAMINAE AND STRATA_BUILD_TESTS)
+endif()
+endmacro()

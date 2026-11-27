@@ -184,6 +184,12 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 # 0.992 of ggml's over 18 interleaved pairs.  -DSTRATA_OWN_CPU_QUANT=OFF builds the ggml-cpu pool.
 option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quant) instead of ggml-cpu's type traits" ON)
 
+# ---- the Laminae layer (src/laminae): this fork's opt-in kernels and paths, behind STRATA_LAMINAE ----
+# Included here, before the first target is created, because the option's compile definition has to be in place
+# when the upstream sources that carry its hooks are compiled.  cmake/laminae.cmake explains the arrangement.
+include(cmake/laminae.cmake)
+strata_laminae_options()
+
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
@@ -894,6 +900,12 @@ elseif(STRATA_BUILD_TESTS)
   set(STRATA_QUANT_NO_GGML ON)
   strata_quant_layer()
 endif()
+
+# ---- the Laminae layer's sources and tests (cmake/laminae.cmake) ----
+# After the targets it attaches to exist (strata_kernels_cpu with its native-expert sources, strata_kernels,
+# strata_engine) and after the GPU section's own tests, so the layer's ctest fixtures follow them.
+strata_laminae_attach()
+strata_laminae_tests()
 
 if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/hit_cpu_order_parity.cu")
   add_executable(hit_cpu_order_parity bench/micro/hit_cpu_order_parity.cu)
