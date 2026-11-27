@@ -22,6 +22,7 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 | 9 | Let an idle AMD card runtime-suspend while the engine is unloaded | `25/01` | control (with `idle_unload_s`) | `terminal/serve/laminae_idle_power.py` |
 | 10 | Create the DFlash2 fork stream only when the fork runs | `28/20` | (with `STRATA_DF2_PRIO=1`) | `src/laminae/df2_fork.cpp` |
 | 11 | Fold the combine wait in only where a shader can acquire at system scope | `42/06` | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) | `src/laminae/verify_hooks.cpp` |
+| 12 | Add the Laminae launch-shape switches for the chain's GEMV kernels | `47/13` | `STRATA_GR_UP_THREADS=1024` (set below: -1.3 to -1.5% of the window's GPU wait). `STRATA_GR_DOWN_RPW=1\|2`, `STRATA_GR_DOWN_THREADS=512`, `STRATA_MMVF_RPB=1\|2` are the instrument, not settings - all three measured flat or worse, and unset every switch is upstream's shape | `src/laminae/wave_supply.cpp` |
 
 Each patch moved into that file in a commit of its own, titled "Move … into the Laminae layer"; the layer
 itself is described below.
