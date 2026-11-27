@@ -8,19 +8,40 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 
 ## Patches (in order)
 
-| # | Commit subject | Source (Gitea BaeNAWA/strata) | Switch |
-|---|---|---|---|
-| 1 | Port the dynamic PCIe-off expert path to 0.1.66 | `9/02` | `--pcie-frac 0` path |
-| 2 | ~~Fix a HIP include in rdna_mmvq.cu for local builds~~ (dropped at the 0.1.69 rebase: upstream `0435d6950` has the same fix) | `9/03` | build |
-| 3 | Port the one-token CPU expert kernels to the 0.1.66 engine | `13/10` | `STRATA_IQ_FAST=1` |
-| 4 | IQ2_S one-token CPU kernel: named-register rewrite (E) | `15/10` | (under IQ_FAST) |
-| 5 | Fold the CPU experts' doorbell into the batched router launch | `16/10` | `STRATA_ROUTE_PUBLISH=2` |
-| 6 | Let the combine read the CPU rows in place | `16/11` | `STRATA_COMBINE_CPU=1`, `STRATA_WAIT_FUSE=1` |
-| 7 | Add an RDNA wavefront-per-row MMVQ layer for the 32-element formats | `21/04` | `STRATA_RDNA_MMVQ_WAVE=3` |
-| 8 | Add a bitwise parity test for STRATA_RDNA_MMVQ_WAVE | `21/05` | test (`mmvq_wave_parity`) |
-| 9 | Let an idle AMD card runtime-suspend while the engine is unloaded | `25/01` | control (with `idle_unload_s`) |
-| 10 | Create the DFlash2 fork stream only when the fork runs | `28/20` | (with `STRATA_DF2_PRIO=1`) |
-| 11 | Fold the combine wait in only where a shader can acquire at system scope | `42/06` | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) |
+| # | Commit subject | Source (Gitea BaeNAWA/strata) | Switch | Layer file |
+|---|---|---|---|---|
+| 1 | Port the dynamic PCIe-off expert path to 0.1.66 | `9/02` | `--pcie-frac 0` path | `src/laminae/verify_hooks.cpp` |
+| 2 | ~~Fix a HIP include in rdna_mmvq.cu for local builds~~ (dropped at the 0.1.69 rebase: upstream `0435d6950` has the same fix) | `9/03` | build | - |
+| 3 | Port the one-token CPU expert kernels to the 0.1.66 engine | `13/10` | `STRATA_IQ_FAST=1` | `src/laminae/cpu/iq_fast.cpp` |
+| 4 | IQ2_S one-token CPU kernel: named-register rewrite (E) | `15/10` | (under IQ_FAST) | `src/laminae/cpu/iq_fast.cpp` |
+| 5 | Fold the CPU experts' doorbell into the batched router launch | `16/10` | `STRATA_ROUTE_PUBLISH=2` | `src/laminae/cuda/route_publish.cu` |
+| 6 | Let the combine read the CPU rows in place | `16/11` | `STRATA_COMBINE_CPU=1`, `STRATA_WAIT_FUSE=1` | `src/laminae/cuda/combine_cpu.cu` |
+| 7 | Add an RDNA wavefront-per-row MMVQ layer for the 32-element formats | `21/04` | `STRATA_RDNA_MMVQ_WAVE=3` | `src/laminae/cuda/wave_mmvq.cu` |
+| 8 | Add a bitwise parity test for STRATA_RDNA_MMVQ_WAVE | `21/05` | test (`mmvq_wave_parity`) | `src/laminae/tests/wave_mmvq_parity.cpp` |
+| 9 | Let an idle AMD card runtime-suspend while the engine is unloaded | `25/01` | control (with `idle_unload_s`) | `terminal/serve/laminae_idle_power.py` |
+| 10 | Create the DFlash2 fork stream only when the fork runs | `28/20` | (with `STRATA_DF2_PRIO=1`) | `src/laminae/df2_fork.cpp` |
+| 11 | Fold the combine wait in only where a shader can acquire at system scope | `42/06` | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) | `src/laminae/verify_hooks.cpp` |
+
+Each patch moved into that file in a commit of its own, titled "Move … into the Laminae layer"; the layer
+itself is described below.
+
+## Layer (`STRATA_LAMINAE`, default ON)
+
+Our code lives under `engine/src/laminae` / `engine/include/strata/laminae` and `terminal/serve/laminae_*.py`;
+`engine/cmake/laminae.cmake` holds the option, the source lists and the tests.  An upstream source carries
+nothing but a short `#if STRATA_LAMINAE` hook, so `-DSTRATA_LAMINAE=OFF` builds the upstream translation units
+and links none of our objects.  Two rules keep that true:
+
+- A hook never changes an upstream line.  Where one has to be altered, the `#if` carries an `#else` with the
+  upstream text verbatim.
+- Where a hook needs engine state, the layer adds a MEMBER FUNCTION to the engine class (declared in the
+  upstream header inside `#if STRATA_LAMINAE`, defined in a layer translation unit).  A member function may be
+  defined in any translation unit, so the body lives in the layer and the hook stays one call.
+
+Checkable, and worth re-running after every rebase: evaluate `#if STRATA_LAMINAE` as false in each upstream
+file we touch and diff against the base commit - the result must be identical.  The Metal and SYCL builds are
+separate CMake projects that never define `STRATA_LAMINAE`, so they compile the upstream sources as they are
+and need no stubs for the layer's entry points.
 
 ## Configuration
 
@@ -56,5 +77,6 @@ Code defaults that are on without any env (not visible in `/proc/<pid>/environ`)
 
 - Quality first, then speed. A switch is adopted only if it is bit-identical to the path it replaces, or (for upstream-side defaults) passes KL <= 0.001 with top-1 36/36 and every diverging greedy pair read. Lossy shortcuts (routing approximations such as `STRATA_ROUTE_TAIL_SKIP`, skipped experts, lower-precision substitutes) are not adopted however large the speedup; every speed number in this directory is taken at full quality.
 - Ports from C5 are optimized rewrites, never structure copies; leftovers close to C5 are rewrite targets.
-- Keep edits to existing files minimal (hooks); put our code in separate files.
+- Keep edits to existing files minimal (hooks); put our code in separate files, behind `STRATA_LAMINAE` (see
+  the Layer section above).
 - Every engine bump: diff the gfx11 default table and dispatch order, profile-check changed switches.
