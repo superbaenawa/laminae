@@ -8,16 +8,20 @@
 //   - set_pcie_off and the two graph hooks it needs (the PCIe share path left out of the captured windows)
 //   - the start-up / per-request decision that drives it (include/strata/laminae/pcie_off.hpp)
 //   - the gate that decides whether a window takes the fused router publish (STRATA_ROUTE_PUBLISH)
+//   - the gates for the CPU-row combine and its fused wait (STRATA_COMBINE_CPU, STRATA_WAIT_FUSE)
 //   - the dispatch-stats note lines the layer's arms add a column to
 #include "strata/core/verify.hpp"
 
 #if STRATA_LAMINAE
 
 #include "strata/laminae/pcie_off.hpp"
+#include "strata/laminae/combine_cpu.hpp"
 #include "strata/laminae/verify_notes.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -113,9 +117,37 @@ int Verifier::lam_route_publish_mode(bool dec_batch, int n, bool has_router, int
     return take ? (mode >= 2 ? 2 : 1) : 0;
 }
 
+// STRATA_COMBINE_CPU (opt-in, bitwise): with CPU experts, the combine reads the CPU rows from the mapped buffer
+// and the GPU's from hit_out, so copy_rows_from_mapped and moe_hit_add do not run at all (two launches a
+// layer-group); STRATA_WAIT_FUSE folds the wait_flag_ge spin in as well (a third).
+//
+// Where it applies.  sg_gated_ (STRATA_LFUSE) is excluded by the caller - that path is off here and the gated
+// combine keeps its own kernel.
+bool Verifier::lam_combine_cpu_applies(bool dec_batch, int n, int k, bool dev_hits, int64_t n_embd) const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_COMBINE_CPU");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on && !ar_on() && !device_plan_ && !dev_hits && !remote_opt_ && !prof_on_ && k == 10 &&
+           strata::kernels::native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 && m_bal_ == nullptr &&
+           strata::kernels::cpu::expert_layout().native && (n_embd & 3) == 0;
+}
+
 }  // namespace strata::core
 
 namespace strata::laminae {
+
+// STRATA_WAIT_FUSE is OFF by default on purpose - ticket 12 measured the upstream rows-wait
+// (copy_rows_from_mapped_after, STRATA_FUSE_WAIT) as a loss on this kind of machine, every polling block reading
+// the flag over PCIe; the fused combine polls from fewer blocks and only for a token that has a CPU row, but it
+// is the same family and has to be measured on its own.
+bool wait_fuse_combine() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_WAIT_FUSE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 
 void note_router_layer(bool batched, bool sg_ready, bool route_prior, int publish) {
     char buf[200];   // strata::dispatch::notef's own buffer and argument count; this line needs a fourth value
@@ -123,6 +155,23 @@ void note_router_layer(bool batched, bool sg_ready, bool route_prior, int publis
                   "router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, "
                   "route_prior=%ld, doorbell in the router launch=%ld (2 = per token)",
                   (long) batched, (long) sg_ready, (long) route_prior, (long) publish);
+    strata::dispatch::note(buf);
+}
+
+void note_experts_rows(int via, bool hits_in_combine) {
+    char buf[200];
+    std::snprintf(buf, sizeof buf,
+                  "experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy, 2 = read by the "
+                  "combine, 3 = and its wait), hits in combine=%ld",
+                  (long) via, (long) hits_in_combine);
+    strata::dispatch::note(buf);
+}
+
+void note_combine_kind(int kind) {
+    char buf[200];
+    std::snprintf(buf, sizeof buf,
+                  "combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 multi+cpu rows)",
+                  (long) kind);
     strata::dispatch::note(buf);
 }
 

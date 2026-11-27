@@ -14,6 +14,7 @@
 #include "strata/core/verify.hpp"
 #if STRATA_LAMINAE
 #include "strata/laminae/route_publish.hpp"
+#include "strata/laminae/combine_cpu.hpp"
 #include "strata/laminae/verify_notes.hpp"
 #endif
 #include "strata/core/pending_cuda_error.hpp"
@@ -320,49 +321,6 @@ inline bool route_window_on() {
 #endif
     }();
     return on;
-}
-// STRATA_COMBINE_CPU (opt-in, bitwise): with CPU experts, the combine reads the CPU rows from the mapped buffer and
-// the GPU's from hit_out, so copy_rows_from_mapped and moe_hit_add do not run at all (two launches a layer-group).
-// STRATA_WAIT_FUSE: and the wait_flag_ge spin folded into it (a third).  WAIT_FUSE is OFF by default on purpose -
-// #12 measured the upstream rows-wait (copy_rows_from_mapped_after, STRATA_FUSE_WAIT) as a loss on this kind of
-// machine, every polling block reading the flag over PCIe; the fused combine polls from fewer blocks and only for a
-// token that has a CPU row, but it is the same family and has to be measured on its own.
-//
-// WAIT_FUSE also needs the device to be able to ACQUIRE at system scope from inside a kernel, and that is an
-// architecture property, not a tuning one.  Folding the spin in replaces the acquire the command processor runs at
-// the combine's dispatch (the AQL packet's system-scope scacquire) with an in-kernel __threadfence_system().  On
-// gfx10 / gfx11 those are not the same fence: __threadfence_system() lowers to `buffer_gl1_inv; buffer_gl0_inv`,
-// byte for byte what agent scope lowers to, because the ISA has no L2 invalidate and no L2 bypass bit (LLVM
-// SIGfx10CacheControl::insertAcquire treats SYSTEM and AGENT alike; its volatile path says outright that "there is
-// no L2 cache coherent bypass control at the ISA level").  gfx12 added one - `global_inv scope:SCOPE_SYS` - which is
-// why fuse_wait_on() below enables the sibling construction (copy_rows_from_mapped_after) on gfx12 only.  So the
-// fused combine wait follows the same gate: `=1` means "where a shader can acquire at system scope", and `=2` forces
-// it on anywhere for A/B work.  Measured on gfx1100 with `=1` ungated: the first multi-token window that routes a CPU
-// expert row diverges from the unfused arm (BaeNAWA/strata#42).
-inline bool g_combine_cpu() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_COMBINE_CPU"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// true where a kernel can acquire at system scope on its own, so a host handshake may be folded into it
-inline bool shader_system_acquire() {
-#if defined(STRATA_USE_HIP)
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
-#else
-    return true;   // CUDA: membar.sys reaches L2
-#endif
-}
-inline bool g_wait_fuse_combine() {
-    static const int env = [] { const char* v = std::getenv("STRATA_WAIT_FUSE"); return v != nullptr ? std::atoi(v) : 0; }();
-    if (env <= 0) return false;
-    if (env >= 2) return true;   // forced: for A/B only, the acquire may be too weak (see above)
-    return shader_system_acquire();
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
@@ -1582,13 +1540,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
 #endif
-    // STRATA_COMBINE_CPU: where the CPU-row combine applies.  sg_gated_ (STRATA_LFUSE) is excluded - that path is
-    // off here and the gated combine keeps its own kernel.
-    auto cfuse_on = [&](int n) {
-        return g_combine_cpu() && !ar_on() && !device_plan_ && !dev_hits && !remote_opt_ && !prof_on_ && K == 10 &&
-               native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 && m_bal_ == nullptr &&
-               strata::kernels::cpu::expert_layout().native && (N & 3) == 0;
-    };
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -2904,7 +2855,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
+#if STRATA_LAMINAE
         bool cpu_in_combine = false;   // STRATA_COMBINE_CPU: the combine reads the mapped CPU rows itself
+#endif
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -2998,11 +2951,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
-            } else if (cfuse_on(n)) {
+#if STRATA_LAMINAE
+            } else if (lam_combine_cpu_applies(dec_batch, (int) n, (int) K, dev_hits, N)) {
                 // the CPU's share stays in the mapped rows: the combine below reads it (and with STRATA_WAIT_FUSE
                 // waits for it), so there is no copy and no hit add
-                if (!g_wait_fuse_combine()) wait_flag_ge(m_flag_, ring, cs);
+                if (!laminae::wait_fuse_combine()) wait_flag_ge(m_flag_, ring, cs);
                 stamp(l, 23, grp);
+#endif
             } else {
                 const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
                 if (!fuse_rows) {
@@ -3024,28 +2979,42 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            cpu_in_combine = cfuse_on(n) && !sg_gated_[grp] &&
-                             native_moe_combine_cpu_supported(m_ymiss_ + (size_t) tb * K * N, hit_out, shared_ + tb * N,
-                                                              bo_ + tb * N, N, K, n);
+#if STRATA_LAMINAE
+            cpu_in_combine = lam_combine_cpu_applies(dec_batch, (int) n, (int) K, dev_hits, N) && !sg_gated_[grp] &&
+                             laminae::combine_cpu_supported(m_ymiss_ + (size_t) tb * K * N, hit_out, shared_ + tb * N,
+                                                            bo_ + tb * N, N, K, n);
             hits_in_combine = !cpu_in_combine && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy, 2 = read by the combine, 3 = and its wait), hits in combine=%ld", (long) (cpu_in_combine ? (g_wait_fuse_combine() ? 3 : 2) : (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr)), (long) hits_in_combine);
+            laminae::note_experts_rows(cpu_in_combine ? (laminae::wait_fuse_combine() ? 3 : 2)
+                                                      : (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr ? 1 : 0),
+                                       hits_in_combine);
             if (!cpu_in_combine && !hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+#else
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
+            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+#endif
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
         if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
-        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 multi+cpu rows)", (long) (cpu_in_combine ? 4 : sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+#if STRATA_LAMINAE
+        laminae::note_combine_kind(cpu_in_combine ? 4 : sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0);
         if (cpu_in_combine) {
             try {
-                native_moe_combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
-                                             shared_ + tb * N, nullptr, bo_ + tb * N, N, n, cs,
-                                             g_wait_fuse_combine() ? m_flag_ : nullptr, ring);
+                laminae::combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                           shared_ + tb * N, nullptr, bo_ + tb * N, N, n, cs,
+                                           laminae::wait_fuse_combine() ? m_flag_ : nullptr, ring);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
+#else
+        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+#endif
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);

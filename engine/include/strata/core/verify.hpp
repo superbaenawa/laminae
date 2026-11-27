@@ -455,6 +455,8 @@ public:
     /// expert.  The values this cannot read for itself (verify.cpp's own statics) come in as arguments.
     int lam_route_publish_mode(bool dec_batch, int n, bool has_router, int n_expert, int k, bool dev_hits,
                                float route_prior, float resident_margin, bool doorbell_store) const;
+    /// STRATA_COMBINE_CPU: where the CPU-row combine applies (the caller adds the shape check and sg_gated_).
+    bool lam_combine_cpu_applies(bool dec_batch, int n, int k, bool dev_hits, int64_t n_embd) const;
 #endif
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp

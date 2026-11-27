@@ -44,7 +44,9 @@ if(STRATA_LAMINAE)
 
   # ---- the GPU kernels ----
   if(TARGET strata_kernels)
-    target_sources(strata_kernels PRIVATE src/laminae/cuda/route_publish.cu)
+    target_sources(strata_kernels PRIVATE
+                   src/laminae/cuda/route_publish.cu
+                   src/laminae/cuda/combine_cpu.cu)
   endif()
 
   # ---- the engine-side paths and the gates that pick them ----

@@ -11,4 +11,10 @@ namespace strata::laminae {
 /// "router layer: ..." with the doorbell-in-the-router-launch column (0 off, 1 the window's rows, 2 per token)
 void note_router_layer(bool batched, bool sg_ready, bool route_prior, int publish);
 
+/// "experts layer: cpu rows via ..." with the two arms this layer adds (2 = read by the combine, 3 = and its wait)
+void note_experts_rows(int via, bool hits_in_combine);
+
+/// "combine layer: kind ..." with this layer's kind 4 (multi + cpu rows)
+void note_combine_kind(int kind);
+
 }  // namespace strata::laminae
