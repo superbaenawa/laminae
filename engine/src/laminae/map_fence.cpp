@@ -1,0 +1,127 @@
+// src/laminae/map_fence.cpp - STRATA_MAP_FENCE (include/strata/laminae/map_fence.hpp).
+//
+// WHAT IS BROKEN.  `hipMemMap` writes no page tables at all: it exports the handle's dmabuf, imports it on the
+// render node and records the piece with no access.  The entries are written by `hipMemSetAccess`, which ends
+// in libdrm's `amdgpu_bo_va_op(..., AMDGPU_VA_OP_MAP)` - amdgpu's GEM_VA ioctl, not KFD's.  That ioctl queues
+// the update and returns: it drops the fence `amdgpu_vm_bo_update(..., immediate=false)` hands back, and when
+// the VM is evicting it returns having done nothing at all ("Errors are not vital here, so they are not
+// reported back to userspace").  A graphics submission would wait for that work; a kernel on a KFD user-mode
+// queue waits for nothing.  So the shader that fills a fresh chunk can reach the pages before they exist:
+//
+//   [gfxhub] page fault ... UTCL2 client TCP, PERMISSION_FAULTS 0x5, MAPPING_ERROR 0x0, RW 0x1
+//
+// 0x5 is bit 0 ("the PTE was not valid") plus bit 2 ("the PTE write bit was not set"): the entry has not been
+// written yet - it is not an entry sitting there without write permission.  Everything after it fails with
+// hipErrorIllegalAddress, which is sticky, so the start is lost.
+//
+// WHY AN ALLOCATION IS THE WAIT.  Ordinary memory takes the OTHER kernel path.  KFD's
+// `kfd_ioctl_map_memory_to_gpu` waits for the VM's queued page-table jobs (`amdgpu_amdkfd_gpuvm_sync_memory`,
+// which syncs on the page directory's reservation and so on everything queued before it) and flushes the TLB,
+// both before it returns.  One allocation taken and given back after a grant is therefore exactly the wait the
+// grant skipped, for as long as the kernel needs and no longer.
+//
+// WHY HOST MEMORY FIRST (this is where we part from the obvious reading of the problem).  A device allocation
+// is the first thing that comes to mind, and it works, but it is the wrong primary here for two reasons of our
+// own:
+//
+//   - It feeds the condition we suspect.  The fault turns up late in a long run of grants, as `hipMemCreate`
+//     carves VRAM 2 MiB at a time; a device allocation on every fence adds to that pressure about 45 times
+//     during a start.  A fence should not push on the thing it is there to survive.
+//   - It is refused exactly where it is needed most.  The grow path runs with the card deliberately full (the
+//     expert cache is sized to fill it), so that is where a device allocation fails and the fence silently
+//     does nothing.
+//
+// Host memory has neither problem, and one more property decides it: ROCr suballocates ordinary VRAM out of
+// 2 MiB blocks, so a device allocation only reaches the kernel when it is larger than one - and nothing
+// guarantees a freed block is not handed straight back the next time, which would turn later fences into
+// no-ops without a word.  Host memory is not suballocated there, so any size reaches KFD every time.  That is
+// why the primary path is a small host allocation and the device one is the fallback.
+//
+// WHY IT SAYS SO OUT LOUD.  The whole fence rests on "this allocation reached the driver", and the way it
+// fails is silence.  The first fence prints what it did and how long it took; a later fence that returns in a
+// small fraction of that time has been served without the kernel, and says so once.  A start that is fenced
+// for real and a start that only thinks it is look the same otherwise.
+//
+// WHERE IT SITS.  VmmRange::commit_run, which is the one place both users of a VmmRange - the elastic K/V
+// pools (layer.cpp) and the expert cache (expert_cache.cpp) - pass through after a successful grant.
+//
+// COST.  One fence per run of newly mapped chunks: about 45 during a start, one per array that gains chunks on
+// a grow.  It allocates and frees; it writes nothing any kernel reads, so no output changes.
+
+#include "strata/laminae/map_fence.hpp"
+
+#if STRATA_LAMINAE
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(_WIN32)
+#include <hip/hip_runtime.h>
+#define STRATA_LAMINAE_MAP_FENCE 1
+#endif
+
+namespace strata::laminae {
+
+#if defined(STRATA_LAMINAE_MAP_FENCE)
+namespace {
+
+constexpr std::size_t HOST_BYTES = 64u << 10;    // not suballocated, so the size only has to be a page or two
+constexpr std::size_t DEVICE_BYTES = 4u << 20;   // fallback: above ROCr's 2 MiB suballocation block
+
+/// Read once a process, like the engine's own switches.
+bool fence_off() {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_MAP_FENCE");
+        return v != nullptr && v[0] == '0';
+    }();
+    return off;
+}
+
+double first_us = 0.0;   // what one fence costs on this machine, from the first one
+bool said_cached = false;
+
+/// The first fence reports the path and the time; a later one that is far quicker never reached the driver.
+void report(const char* path, double us) {
+    if (first_us == 0.0) {
+        first_us = us;
+        std::fprintf(stderr, "strata: the VMM map fence is on (%s, %.0f us); STRATA_MAP_FENCE=0 leaves it out\n",
+                     path, us);
+    } else if (!said_cached && us * 4.0 < first_us) {
+        said_cached = true;
+        std::fprintf(stderr, "strata: the VMM map fence returned in %.0f us against %.0f us for the first one: "
+                             "the allocation was served without the driver, so this fence waited for nothing\n",
+                     us, first_us);
+    }
+}
+
+}   // namespace
+#endif
+
+void map_fence() {
+#if defined(STRATA_LAMINAE_MAP_FENCE)
+    if (fence_off()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto spent_us = [&] {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    };
+    void* p = nullptr;
+    if (hipHostMalloc(&p, HOST_BYTES, hipHostMallocMapped) == hipSuccess) {
+        (void) hipHostFree(p);
+        report("host", spent_us());
+        return;
+    }
+    (void) hipGetLastError();
+    if (hipMalloc(&p, DEVICE_BYTES) == hipSuccess) {   // no host memory to pin: the device path still waits
+        (void) hipFree(p);
+        report("device", spent_us());
+        return;
+    }
+    (void) hipGetLastError();
+#endif
+}
+
+}   // namespace strata::laminae
+
+#endif

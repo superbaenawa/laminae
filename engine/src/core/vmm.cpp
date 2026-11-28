@@ -162,6 +162,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#if STRATA_LAMINAE
+#include "strata/laminae/map_fence.hpp"
+#endif
 #endif
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
@@ -282,7 +285,12 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
+#if STRATA_LAMINAE
+    // the grant is queued, not applied, when hipMemSetAccess returns (laminae/map_fence.hpp)
+    if (set_access(lo, hi)) { strata::laminae::map_fence(); return true; }
+#else
     if (set_access(lo, hi)) return true;
+#endif
     for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
     return false;
 }
