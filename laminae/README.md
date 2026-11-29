@@ -24,6 +24,7 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 | 11 | Fold the combine wait in only where a shader can acquire at system scope | `42/06` | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) | `src/laminae/verify_hooks.cpp` |
 | 12 | Add the Laminae launch-shape switches for the chain's GEMV kernels | `47/13` | `STRATA_GR_UP_THREADS=1024` (set below: -1.3 to -1.5% of the window's GPU wait). `STRATA_GR_DOWN_RPW=1\|2`, `STRATA_GR_DOWN_THREADS=512`, `STRATA_MMVF_RPB=1\|2` are the instrument, not settings - all three measured flat or worse, and unset every switch is upstream's shape | `src/laminae/wave_supply.cpp` |
 | 13 | Wait for the page tables after each VMM grant before a kernel touches the chunk | `55/06` | `STRATA_MAP_FENCE` (on by default; `=0` leaves it out, A/B only) | `src/laminae/map_fence.cpp` |
+| 14 | Retry the same start when the elastic K/V pools fail to come up | `55/14` | control (same argv, `STRATA_START_RETRIES`; on the A/B path only when the map fence is off or misses) | `terminal/serve/laminae_start_retry.py` |
 
 Each patch moved into that file in a commit of its own, titled "Move … into the Laminae layer"; the layer
 itself is described below.

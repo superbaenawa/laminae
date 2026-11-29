@@ -564,6 +564,10 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
         return False
     lines = [x.strip() for x in text.splitlines() if x.strip()]
     engine_lines = [x for x in lines if not x.startswith("[strata]")]
+    with contextlib.suppress(ImportError):      # the Laminae layer: absent upstream, and then this is a no-op
+        from serve.laminae_start_retry import elastic_kv_setup_fault
+        if not engine_crashed(rc) and elastic_kv_setup_fault(engine_lines):
+            return True
     if any(m in text for m in TRANSIENT_START_MARKS):
         return all(x.startswith("terminate called") or x.startswith("what()") or
                    any(m in x for m in TRANSIENT_START_MARKS) for x in engine_lines)
@@ -932,10 +936,18 @@ class StrataEngine:
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
                 exit_words = engine_exit_words(proc.returncode)
+                laminae_why = None
+                with contextlib.suppress(ImportError):      # the Laminae layer: absent upstream, and then this is a no-op
+                    from serve.laminae_start_retry import start_retry_notice
+                    laminae_why = start_retry_notice([x.strip() for x in start_log_text(log, log_start).splitlines()
+                                                      if x.strip() and not x.strip().startswith("[strata]")])
                 if start_log_marks(log, log_start):         # the runtime said so itself (hsa_exception ...)
                     print(f"[strata] the engine stopped while the GPU runtime was starting (most often right after "
                           f"another engine exited, whose GPU queues were still being released"
                           f"{'; ' + exit_words if exit_words else ''}): starting it again in {wait_s:.0f} s "
+                          f"(try {_attempt + 2} of {START_RETRIES + 1})", flush=True)
+                elif laminae_why:                           # the Laminae layer named it: say that, not "nothing in the log"
+                    print(f"[strata] {laminae_why}: starting it again in {wait_s:.0f} s "
                           f"(try {_attempt + 2} of {START_RETRIES + 1})", flush=True)
                 else:                                       # an exit with nothing in the log: say only what is known
                     print(f"[strata] the engine exited before it wrote anything to its log"

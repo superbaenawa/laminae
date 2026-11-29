@@ -23,7 +23,7 @@ LAYER_PREFIXES = ("engine/src/laminae/", "engine/include/strata/laminae/", "lami
 # be listed here: a C or C++ source that cannot pass the check has a hook that changed an upstream line.
 NO_PREPROCESSOR = {
     "engine/CMakeLists.txt": "include(cmake/laminae.cmake) and the three macro calls",
-    "terminal/serve/server.py": "the import of serve/laminae_idle_power.py inside a suppressed ImportError",
+    "terminal/serve/server.py": "imports of the serve/laminae_*.py layer files, each inside a suppressed\n                                 ImportError (laminae_idle_power, laminae_start_retry)",
 }
 
 
