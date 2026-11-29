@@ -80,7 +80,9 @@ Code defaults that are on without any env (not visible in `/proc/<pid>/environ`)
 
 ## Rules
 
-- Quality first, then speed. A switch is adopted only if it is bit-identical to the path it replaces, or (for upstream-side defaults) passes KL <= 0.001 with top-1 36/36 and every diverging greedy pair read. Lossy shortcuts (routing approximations such as `STRATA_ROUTE_TAIL_SKIP`, skipped experts, lower-precision substitutes) are not adopted however large the speedup; every speed number in this directory is taken at full quality.
+- Quality first, then speed. A switch is adopted only if it is bit-identical to the path it replaces, or (for upstream-side defaults and other bit-changing items) passes, on the m3 harness with fixed draft costs, mean KL <= 0.001 AND max KL <= 0.01 over the 36 dumps, top-1 36/36, and every diverging greedy pair read in full. The greedy requests run to 512 tokens and are compared on the answer (content), not on the reasoning prefix; every one must end with finish_reason "stop" on both sides, or the record is incomplete. Reference and arm use the same greedy length: the generated length changes the engine state later requests see, so it is part of the bit reference.
+- A speed gain is adopted only when its paired-ratio CI95 excludes 1.0 and its cost column is filled in (VRAM slots or bytes, maintenance surface). The ratio is stated with its metric (tok/s, window GPU wait, prefill tok/s); there is no flat ratio floor. Bit-identical switches with no measured loss stay on without a significant gain (other models and quant types may need them).
+- Lossy shortcuts (routing approximations such as `STRATA_ROUTE_TAIL_SKIP`, skipped experts, lower-precision substitutes) are not adopted however large the speedup; every speed number in this directory is taken at full quality.
 - Ports from C5 are optimized rewrites, never structure copies; leftovers close to C5 are rewrite targets.
 - Keep edits to existing files minimal (hooks); put our code in separate files, behind `STRATA_LAMINAE` (see
   the Layer section above).
