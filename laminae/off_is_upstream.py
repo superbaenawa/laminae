@@ -55,7 +55,7 @@ def main():
                              capture_output=True, text=True, check=True).stdout.split()
     bad = 0
     for path in changed:
-        if path.startswith(LAYER_PREFIXES) or "/laminae_" in path:
+        if path.startswith(LAYER_PREFIXES) or "/laminae_" in path or "/test_laminae_" in path:
             continue
         if path in NO_PREPROCESSOR:
             print(f"skip  {path}   (no preprocessor: {NO_PREPROCESSOR[path]})")
