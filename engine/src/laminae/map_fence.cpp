@@ -1,24 +1,47 @@
 // src/laminae/map_fence.cpp - STRATA_MAP_FENCE (include/strata/laminae/map_fence.hpp).
 //
-// WHAT IS BROKEN.  `hipMemMap` writes no page tables at all: it exports the handle's dmabuf, imports it on the
-// render node and records the piece with no access.  The entries are written by `hipMemSetAccess`, which ends
-// in libdrm's `amdgpu_bo_va_op(..., AMDGPU_VA_OP_MAP)` - amdgpu's GEM_VA ioctl, not KFD's.  That ioctl queues
-// the update and returns: it drops the fence `amdgpu_vm_bo_update(..., immediate=false)` hands back, and when
-// the VM is evicting it returns having done nothing at all ("Errors are not vital here, so they are not
-// reported back to userspace").  A graphics submission would wait for that work; a kernel on a KFD user-mode
-// queue waits for nothing.  So the shader that fills a fresh chunk can reach the pages before they exist:
+// WHAT THE GRANT LEAVES UNDONE.  `hipMemMap` writes no page tables at all: it exports the handle's dmabuf,
+// imports it on the render node and records the piece with no access.  The entries are written by
+// `hipMemSetAccess`, which ends in libdrm's `amdgpu_bo_va_op(..., AMDGPU_VA_OP_MAP)` - amdgpu's GEM_VA ioctl,
+// not KFD's.  Three things about that ioctl, each read off the driver rather than inferred from the symptom:
+//
+//   - It writes the entries before it returns.  With the whole of VRAM visible the driver picks CPU updates
+//     for a compute context, and a KFD process's VM is one; it stores the entries, orders them and flushes
+//     the host data path on the way out, handing back no fence because there is nothing left to wait for.
+//     Nothing about the writing itself is deferred on this card.
+//   - It invalidates nothing, and on this path nothing else does either.  A fresh map asks for no flush at
+//     all - the driver raises one only when it is clearing a mapping or re-pointing a moved one - so the
+//     invalidate is never even created, and when it is created it is a work item handed to the system queue
+//     rather than a step the caller waits through.  From the first chunk to the last, nothing tells the card
+//     to look again.
+//   - While the VM is flagged as evicting it returns having done nothing, and says nothing: it hands back a
+//     stub and writes no line to the kernel log.  TTM raises that flag merely by *asking* whether a page
+//     table is worth evicting, and only a validate lowers it, which nothing here performs.  What rules this
+//     one out is not the driver but where the failure lands: a flag that stays up would strike whichever
+//     array was unlucky and every array after it, and the fault is always on the last chunk mapped.
+//
+// So the shader that fills a fresh chunk can reach it while the card is still working from what it knew:
 //
 //   [gfxhub] page fault ... UTCL2 client TCP, PERMISSION_FAULTS 0x5, MAPPING_ERROR 0x0, RW 0x1
 //
-// 0x5 is bit 0 ("the PTE was not valid") plus bit 2 ("the PTE write bit was not set"): the entry has not been
-// written yet - it is not an entry sitting there without write permission.  Everything after it fails with
-// hipErrorIllegalAddress, which is sticky, so the start is lost.
+// Everything after it fails with hipErrorIllegalAddress, which is sticky, so the start is lost.  (The kernel
+// prints those fields raw and documents none of them, and rate limits the line, so read it as a signature to
+// match - not as a reading of what the walker found, and not as a count of the pages that faulted.)
 //
-// WHY AN ALLOCATION IS THE WAIT.  Ordinary memory takes the OTHER kernel path.  KFD's
-// `kfd_ioctl_map_memory_to_gpu` waits for the VM's queued page-table jobs (`amdgpu_amdkfd_gpuvm_sync_memory`,
-// which syncs on the page directory's reservation and so on everything queued before it) and flushes the TLB,
-// both before it returns.  One allocation taken and given back after a grant is therefore exactly the wait the
-// grant skipped, for as long as the kernel needs and no longer.
+// WHAT THE FENCE DOES.  Ordinary memory takes the OTHER kernel path.  KFD's `kfd_ioctl_map_memory_to_gpu`
+// waits for the VM's queued page-table work, invalidates the context's translation caches ("Flush TLBs after
+// waiting for the page table updates to complete") and validates the page tables, which lowers the evicting
+// flag - all three before it returns.  One allocation taken and given back after a grant therefore covers
+// every way the grant can leave the card behind, without us having to know which one we are living through.
+//
+// WHAT HAS NOT BEEN SHOWN: which of the three is the one that matters.  Waiting the same length of time and
+// calling nothing at all - a spin of 250 us, the allocation's own measured mean - takes most of the failures
+// away: 2 starts in 150 against 14 in 150 with no fence, where the fence gives 0 in 150, all alternated on one
+// card under one condition.  An ordering argument does not predict that, and 0 against 2 does not separate at
+// this many starts.  So the fence is kept for being the superset of the spin, not because the measurement
+// picked it out, and what follows is a measurement on this machine rather than a constant anyone promised:
+// 19/150 and 14/150 without it, 0/150 with it, which bounds what is left at 2.0% (one-sided 95%) against a
+// base of 12.7%.  A later start that wants this re-opened should read that pair of numbers first.
 //
 // WHY HOST MEMORY FIRST (this is where we part from the obvious reading of the problem).  A device allocation
 // is the first thing that comes to mind, and it works, but it is the wrong primary here for two reasons of our
@@ -43,7 +66,10 @@
 // for real and a start that only thinks it is look the same otherwise.
 //
 // WHERE IT SITS.  VmmRange::commit_run, which is the one place both users of a VmmRange - the elastic K/V
-// pools (layer.cpp) and the expert cache (expert_cache.cpp) - pass through after a successful grant.
+// pools (layer.cpp) and the expert cache (expert_cache.cpp) - pass through after a successful grant.  After
+// the grant and before the fill that reads it; the same point is also ahead of the next run's allocations,
+// which is where the evicting flag would go up, so one call stands in both places.  A fence ahead of a run
+// instead of after it would stand in only the second.
 //
 // COST.  One fence per run of newly mapped chunks: about 45 during a start, one per array that gains chunks on
 // a grow.  It allocates and frees; it writes nothing any kernel reads, so no output changes.
