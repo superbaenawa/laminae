@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/laminae.hpp - the Laminae layer's common header.
 //
 // The layer holds everything this fork adds to the engine.  An upstream source carries only a hook: a short

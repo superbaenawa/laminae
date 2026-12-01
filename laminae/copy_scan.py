@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Find code the Laminae layer carries over line for line from somewhere else.
 
 The layer's rule (ticket 64): nothing in it is transcribed from upstream, from C5 or from a

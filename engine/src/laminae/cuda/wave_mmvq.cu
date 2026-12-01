@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/cuda/wave_mmvq.cu - a wavefront-per-row decode GEMV on gfx1100..gfx1201 for the four 32-element
 // formats (Q4_0, Q5_0, Q8_0, IQ4_NL), covering the shapes native_mmvq.cu's small_mmvq serves:
 //   - exact_kernel<Codec, COLS>:  the generic layout's four warp-group partial sums gathered in ONE Wave32's

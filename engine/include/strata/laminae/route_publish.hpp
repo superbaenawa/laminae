@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/route_publish.hpp - STRATA_ROUTE_PUBLISH: the CPU experts' doorbell folded into the
 // batched router launch.
 //

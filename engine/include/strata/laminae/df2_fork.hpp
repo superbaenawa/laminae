@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/df2_fork.hpp - STRATA_DF2_FORK: the DFlash2 round's second branch.
 //
 // The branch is a build-time default (on for CUDA, off for HIP) that the drafter reads twice: once to decide

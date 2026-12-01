@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 // include/strata/laminae/map_fence.hpp - STRATA_MAP_FENCE: hold the host until a VMM grant is in the page tables.
 //

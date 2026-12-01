@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/df2_pack.cpp - STRATA_DF2_PACK2 (include/strata/laminae/df2_pack.hpp).
 //
 // Three pieces: the pack index (read from the FILE, so the layer never reaches into the drafter to learn what

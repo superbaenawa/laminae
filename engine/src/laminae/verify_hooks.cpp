@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/verify_hooks.cpp - the Laminae layer's half of the verify windows.
 //
 // The hooks in src/core/verify.cpp are calls and nothing else; the reasoning and the state they need live here.

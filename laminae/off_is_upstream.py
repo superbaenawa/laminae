@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Check the layer's central claim: with STRATA_LAMINAE off, every upstream source we touch is upstream's.
 
 Evaluates `#if STRATA_LAMINAE` as false (taking the `#else` branch where there is one) and leaves every other
@@ -23,6 +25,7 @@ LAYER_PREFIXES = ("engine/src/laminae/", "engine/include/strata/laminae/", "lami
 NO_PREPROCESSOR = {
     "engine/CMakeLists.txt": "include(cmake/laminae.cmake) and the three macro calls",
     "terminal/serve/server.py": "imports of the serve/laminae_*.py layer files, each inside a suppressed\n                                 ImportError (laminae_idle_power, laminae_start_retry)",
+    "COPYING": "the GPL-3.0 text for the layer files; nothing builds from it",
 }
 
 

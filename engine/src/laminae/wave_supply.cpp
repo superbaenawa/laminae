@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/wave_supply.cpp - STRATA_GR_DOWN_RPW, STRATA_GR_DOWN_THREADS, STRATA_GR_UP_THREADS,
 // STRATA_MMVF_RPB (include/strata/laminae/wave_supply.hpp, which says what each is for and what was measured).
 //

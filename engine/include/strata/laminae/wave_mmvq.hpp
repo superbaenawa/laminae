@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/wave_mmvq.hpp - the layer's RDNA wavefront-per-row MMVQ entry point.
 //
 // The upstream src/kernels/cuda/native_mmvq.cu carries one `#if STRATA_LAMINAE` hook, in small_mmvq, that calls

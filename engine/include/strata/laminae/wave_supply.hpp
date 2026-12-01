@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/wave_supply.hpp - the layer's launch-shape switches for the decode chain's GEMV kernels.
 //
 // Each kernel below is launched at a shape its call site fixes, and each carries a template parameter that

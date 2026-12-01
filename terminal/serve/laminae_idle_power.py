@@ -1,3 +1,5 @@
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Laminae: let an AMD card runtime-suspend while the engine is unloaded (idle_unload_s).
 
 Every read of an amdgpu card's sysfs (gpu_busy_percent, mem_info_vram_*, hwmon) resumes the device, so the

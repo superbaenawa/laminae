@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/cuda/wave_mmvq_small.cuh - how this layer's wavefront GEMV reads the four 32-element GGUF weight
 // formats (Q4_0, Q5_0, Q8_0, IQ4_NL) and the Q8_1 activation blocks they are dotted against.
 //

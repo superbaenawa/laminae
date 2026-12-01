@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/tests/combine_cpu_parity.cpp - STRATA_COMBINE_WAVE (src/laminae/cuda/combine_cpu.cu): the two combine
 // kernels of the cpu-row combine, bitwise against each other.  HIP / CUDA, synthetic, no model.
 //

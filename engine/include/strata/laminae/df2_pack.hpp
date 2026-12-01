@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/df2_pack.hpp - STRATA_DF2_PACK2: a second DFlash2 pack, picked per request.
 //
 // Two packs of the same drafter differ only in their weights, and which one drafts better depends on how the

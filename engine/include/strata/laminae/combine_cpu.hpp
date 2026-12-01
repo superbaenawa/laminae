@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/combine_cpu.hpp - STRATA_COMBINE_CPU / STRATA_WAIT_FUSE: the MoE combine reading the
 // CPU experts' rows where the window left them.
 //

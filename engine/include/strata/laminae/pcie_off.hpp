@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/pcie_off.hpp - --pcie-frac 0: the PCIe share path left out of the window graphs.
 //
 // The pool plans no PCIe share, so the captured window can leave that path out entirely - no flag-B wait, no

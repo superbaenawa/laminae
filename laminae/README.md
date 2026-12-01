@@ -93,6 +93,17 @@ Code defaults that are on without any env (not visible in `/proc/<pid>/environ`)
 - gfx11 table (17 switches): `CVEC_FUSE TOPK_REG_MIN_BLOCKS Q8_PACKED Q6_PACKED MMVF_ROWS ATTN_LANECELL ATTN_MERGE_V2 EXPERT_V2 EXPERT_V2K EXPDEC TSUM LFUSE GDN_SPLIT PLE_BATCH SMALL_UNR GR_Q32_G GR_Q8_PFS` (Laminae overrides `Q6_PACKED=0`)
 - `HC_Q8` on for discrete RDNA3 (`native_dense.cpp`, logs "8-bit hyper-connection weights are on")
 
+## License
+
+Two licenses, split by file:
+
+| Files | License | Text |
+|---|---|---|
+| Upstream `Niko1221/Strata` files, including the short `#if STRATA_LAMINAE` hooks inside them | MIT (upstream's terms, unchanged) | `LICENSE` |
+| Laminae layer: `engine/src/laminae/`, `engine/include/strata/laminae/`, `engine/cmake/laminae.cmake`, `laminae/`, `terminal/serve/laminae_*.py`, `terminal/serve/test_laminae_*.py` | GPL-3.0-or-later | `COPYING` |
+
+Each layer file opens with `Copyright (C) 2026 BaeNAWA` and `SPDX-License-Identifier: GPL-3.0-or-later`; upstream files keep their own headers. BaeNAWA publishes on GitHub as `superbaenawa`. A build with the layer (`STRATA_LAMINAE=ON`, the default) is a combined work under GPL-3.0-or-later; `-DSTRATA_LAMINAE=OFF` compiles no layer file. `laminae/license_scan.py` checks the split (exit 0 = every added file has the header, no upstream license line touched, `LICENSE` equal to the base's, `COPYING` present).
+
 ## Rules
 
 - Quality first, then speed. A switch is adopted only if it is bit-identical to the path it replaces, or (for upstream-side defaults and other bit-changing items) passes, on the m3 harness with fixed draft costs, mean KL <= 0.001 AND max KL <= 0.01 over the 36 dumps, top-1 36/36, and every diverging greedy pair read in full. The greedy requests run to 512 tokens and are compared on the answer (content), not on the reasoning prefix; every one must end with finish_reason "stop" on both sides, or the record is incomplete. Reference and arm use the same greedy length: the generated length changes the engine state later requests see, so it is part of the bit reference.

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/tests/route_publish_parity.cpp - STRATA_ROUTE_PUBLISH (src/laminae/cuda/route_publish.cu), tested
 // bitwise against the engine's own batched router.  HIP / CUDA, synthetic, no model.
 //

@@ -1,3 +1,5 @@
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Laminae: start a card's engine again when the elastic K/V pools failed to come up.
 
 Setting up the elastic K/V maps its pools a chunk at a time and clears each new chunk with a shader.  The grant

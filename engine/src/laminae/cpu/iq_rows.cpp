@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/cpu/iq_rows.cpp - Laminae's CPU expert rows for the i-quant weight formats.
 //
 // Four kernels live here.  Each one stands in for a row the engine would otherwise compute somewhere else and

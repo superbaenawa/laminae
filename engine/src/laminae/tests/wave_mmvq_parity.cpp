@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/tests/wave_mmvq_parity.cpp - STRATA_RDNA_MMVQ_WAVE=3 (the exact wavefront-per-row layout), tested bitwise
 // against the layout the engine runs with the switch off.  RDNA (STRATA_ENABLE_HIP) only; synthetic, no model.
 //

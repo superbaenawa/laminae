@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/map_fence.cpp - STRATA_MAP_FENCE (include/strata/laminae/map_fence.hpp).
 //
 // WHAT THE GRANT LEAVES UNDONE.  `hipMemMap` writes no page tables at all: it exports the handle's dmabuf,

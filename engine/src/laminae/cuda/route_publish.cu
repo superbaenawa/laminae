@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/cuda/route_publish.cu - STRATA_ROUTE_PUBLISH: the batched top-10 and the CPU experts' doorbell in
 // one launch (include/strata/laminae/route_publish.hpp).
 //

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/cuda/combine_cpu.cu - STRATA_COMBINE_CPU / STRATA_WAIT_FUSE
 // (include/strata/laminae/combine_cpu.hpp).
 //

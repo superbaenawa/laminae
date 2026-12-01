@@ -1,3 +1,5 @@
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 # solution IDs are scoped to this hipBLASLt version and device architecture
 STRATA_HIPBLASLT_TUNING_V1 gfx1100 100200
 bf16 1 2560 1 4096 541

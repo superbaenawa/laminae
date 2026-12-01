@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/verify_notes.hpp - the dispatch-stats notes the layer's paths change.
 //
 // A note line names what the window actually did, so a line that mentions the layer's arms has to be written by

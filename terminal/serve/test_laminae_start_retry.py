@@ -1,3 +1,5 @@
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 """serve/test_laminae_start_retry.py: the Laminae layer that lets the launcher start the same engine again when the
 elastic K/V lost the race against its own page grants, instead of falling back to the other drafter for the life of
 that engine.  No GPU and no engine: transient_start_failure is given the log a failed start leaves behind.

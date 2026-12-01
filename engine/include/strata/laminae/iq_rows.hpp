@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // include/strata/laminae/iq_rows.hpp - the layer's CPU expert kernels for the i-quant formats.
 //
 // src/laminae/cpu/iq_rows.cpp holds the kernels.  Three of the declarations below are the hook entry points: each

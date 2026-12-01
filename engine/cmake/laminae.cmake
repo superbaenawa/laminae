@@ -1,3 +1,5 @@
+# Copyright (C) 2026 BaeNAWA
+# SPDX-License-Identifier: GPL-3.0-or-later
 # cmake/laminae.cmake - the Laminae layer (src/laminae): this fork's opt-in kernels and paths.
 #
 # Everything this fork adds to the engine lives under src/laminae / include/strata/laminae and is compiled only

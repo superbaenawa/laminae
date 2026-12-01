@@ -1,3 +1,5 @@
+// Copyright (C) 2026 BaeNAWA
+// SPDX-License-Identifier: GPL-3.0-or-later
 // src/laminae/df2_fork.cpp - STRATA_DF2_FORK (include/strata/laminae/df2_fork.hpp).
 //
 // Upstream reads the switch where the round graph is captured, as a function-local static inside capture().
