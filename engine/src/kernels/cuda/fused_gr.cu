@@ -2404,8 +2404,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 // Laminae STRATA_GR_UP_THREADS (laminae/wave_supply.hpp): the block width as a parameter.  The two locals shadow the
 // file's constants so the body below is upstream's line for line; THR = Q32_THREADS is upstream's kernel.
 template <int T, int G = 1, int THR = Q32_THREADS>
-__global__ void __launch_bounds__(THR) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
-                                                           const float* __restrict__ ssg) {
+__global__ void __launch_bounds__(THR)
+gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
     constexpr int Q32_THREADS = THR, Q32_WARPS = THR / 32;
 #else
 template <int T, int G = 1>

@@ -448,7 +448,7 @@ public:
     /// request can set a share of its own (the `pcie_frac` tuning key), so this is called again whenever that
     /// share crosses 0.  A no-op when the value does not change; `err` carries a refusal (a prelaunched window).
     bool set_pcie_off(bool off, std::string& err);
-    bool pcie_off() const { return pcie_off_; }
+    bool pcie_off() const { return pcie_path_dropped_; }
     void lam_drop_batch_graphs(int& dropped);                 // drop_window_graphs's hook: the batch layouts' pairs
     bool lam_recapture_window(int sl, int T, std::string& err);   // pl_launch's hook: capture a dropped window again
     /// STRATA_ROUTE_PUBLISH: 0 off, 1 the window's rows on any miss, 2 only the tokens that route a non-resident
@@ -457,6 +457,10 @@ public:
                                float route_prior, float resident_margin, bool doorbell_store) const;
     /// STRATA_COMBINE_CPU: where the CPU-row combine applies (the caller adds the shape check and sg_gated_).
     bool lam_combine_cpu_applies(bool dec_batch, int n, int k, bool dev_hits, int64_t n_embd) const;
+    /// The whole decision at the experts hook: the switch, the shapes, sg_gated_ and the buffers the kernel takes.
+    bool lam_cpu_rows_in_combine(bool dec_batch, int n, int k, bool dev_hits, int64_t n_embd, bool gated,
+                                 const float* mapped, const float* hit_out, const float* shared,
+                                 const float* out) const;
 #endif
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
@@ -753,7 +757,7 @@ private:
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
 #if STRATA_LAMINAE
-    bool pcie_off_ = false;                                      // set_pcie_off: no PCIe share (--pcie-frac 0)
+    bool pcie_path_dropped_ = false;                             // set_pcie_off: no PCIe share (--pcie-frac 0)
 #endif
     // STRATA_MEGAKERNEL=1 (RDNA3/4 persistent GDN dense chain): device counter scratch + mapped stall word
     unsigned* mk_counters_ = nullptr;

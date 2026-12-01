@@ -16,8 +16,8 @@ namespace strata::laminae {
 namespace {
 
 int env_int(const char* name, int unset) {
-    const char* v = std::getenv(name);
-    return (v && v[0]) ? std::atoi(v) : unset;
+    const char* set = std::getenv(name);
+    return (set != nullptr && set[0] != '\0') ? std::atoi(set) : unset;
 }
 
 }  // namespace

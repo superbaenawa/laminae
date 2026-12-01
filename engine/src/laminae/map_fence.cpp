@@ -98,11 +98,11 @@ constexpr std::size_t DEVICE_BYTES = 4u << 20;   // fallback: above ROCr's 2 MiB
 
 /// Read once a process, like the engine's own switches.
 bool fence_off() {
-    static const bool off = [] {
-        const char* v = std::getenv("STRATA_MAP_FENCE");
-        return v != nullptr && v[0] == '0';
+    static const bool left_out = [] {
+        const char* set = std::getenv("STRATA_MAP_FENCE");
+        return set != nullptr && set[0] == '0';
     }();
-    return off;
+    return left_out;
 }
 
 double first_us = 0.0;   // what one fence costs on this machine, from the first one
@@ -128,23 +128,24 @@ void report(const char* path, double us) {
 void map_fence() {
 #if defined(STRATA_LAMINAE_MAP_FENCE)
     if (fence_off()) return;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto started = std::chrono::steady_clock::now();
     const auto spent_us = [&] {
-        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
     };
-    void* p = nullptr;
-    if (hipHostMalloc(&p, HOST_BYTES, hipHostMallocMapped) == hipSuccess) {
-        (void) hipHostFree(p);
+    const auto drop_error = [] { static_cast<void>(hipGetLastError()); };
+    void* block = nullptr;
+    if (hipHostMalloc(&block, HOST_BYTES, hipHostMallocMapped) == hipSuccess) {
+        static_cast<void>(hipHostFree(block));
         report("host", spent_us());
         return;
     }
-    (void) hipGetLastError();
-    if (hipMalloc(&p, DEVICE_BYTES) == hipSuccess) {   // no host memory to pin: the device path still waits
-        (void) hipFree(p);
+    drop_error();
+    if (hipMalloc(&block, DEVICE_BYTES) == hipSuccess) {   // no host memory to pin: the device path still waits
+        static_cast<void>(hipFree(block));
         report("device", spent_us());
         return;
     }
-    (void) hipGetLastError();
+    drop_error();
 #endif
 }
 

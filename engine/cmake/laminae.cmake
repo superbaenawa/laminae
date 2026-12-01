@@ -38,7 +38,7 @@ if(STRATA_LAMINAE)
       # the flags of src/kernels/cpu/iq_avx512.cpp plus -mavx512bitalg: the IQ3_XXS sign parity of the IQ_FAST rows
       # uses vpopcntb.  Only this file needs it, so the upstream unit keeps upstream's flags.
       set_source_files_properties(src/laminae/cpu/iq_fast.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mavx512bitalg;-mbmi2;-mf16c;-mfma")
+                                  "-mavx512bitalg;-mavx512vpopcntdq;-mavx512vbmi;-mavx512vnni;-mavx512dq;-mavx512vl;-mavx512bw;-mavx512f;-mf16c;-mfma;-mbmi2")
     endif()
   endif()
 
@@ -47,8 +47,7 @@ if(STRATA_LAMINAE)
   # backend's glob over src/**/*.cu (cmake/hip_backend.cmake) has already given them LANGUAGE HIP; a CUDA build
   # compiles them as CUDA.
   if(TARGET strata_kernels)
-    target_sources(strata_kernels PRIVATE
-                   src/laminae/cuda/route_publish.cu
+    target_sources(strata_kernels PRIVATE src/laminae/cuda/route_publish.cu
                    src/laminae/cuda/combine_cpu.cu
                    src/laminae/cuda/wave_mmvq.cu
                    src/laminae/wave_supply.cpp)
@@ -78,7 +77,7 @@ if(STRATA_LAMINAE AND STRATA_BUILD_TESTS)
   # it read that dump back and compare in their own address space.  The dump goes in the BUILD directory; the source
   # tree is not touched.  Every other environment variable that steers this path is fixed by the binary itself (see
   # the file header), so nothing here needs an ENVIRONMENT property.
-  if(STRATA_ENABLE_HIP)
+  if(STRATA_ENABLE_HIP AND TARGET strata_kernels)
     set_source_files_properties(src/laminae/tests/wave_mmvq_parity.cpp PROPERTIES LANGUAGE HIP)
     add_executable(mmvq_wave_parity src/laminae/tests/wave_mmvq_parity.cpp)
     target_include_directories(mmvq_wave_parity PRIVATE ${_strata_gpu_include_directories})
@@ -105,6 +104,22 @@ if(STRATA_LAMINAE AND STRATA_BUILD_TESTS)
     add_test(NAME mmvq_wave_parity_warpsum
              COMMAND mmvq_wave_parity --mode 3 --tsum 0 --rows1 --ref ${_wave_ref_ws} --expect same)
     set_tests_properties(mmvq_wave_parity_warpsum PROPERTIES FIXTURES_REQUIRED mmvq_wave_ref_warpsum TIMEOUT 900)
+  endif()
+
+  # STRATA_ROUTE_PUBLISH (src/laminae/cuda/route_publish.cu): the ten ids and ten weights its fused launch
+  # publishes, against the engine's own batched router, in ONE process - neither entry point reads an
+  # environment switch, so no dump file and no fixture are needed here (the file header says why).  The same
+  # run checks the half that has no second implementation against its contract: ids_out, the doorbell, and
+  # which activation rows reach x_out.
+  if(TARGET strata_kernels)
+    if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA)
+      set_source_files_properties(src/laminae/tests/route_publish_parity.cpp PROPERTIES LANGUAGE HIP)
+    endif()
+    add_executable(route_publish_parity src/laminae/tests/route_publish_parity.cpp)
+    target_include_directories(route_publish_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(route_publish_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME route_publish_parity COMMAND route_publish_parity)
+    set_tests_properties(route_publish_parity PROPERTIES TIMEOUT 900)
   endif()
 endif()
 endmacro()

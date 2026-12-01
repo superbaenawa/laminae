@@ -8,8 +8,7 @@ changed an upstream line without putting it back in an `#else` - the thing that 
     laminae/off_is_upstream.py [<base commit>]        # default: the base this tree was rebased onto
 
 Run it from the engine tree's root, after every rebase.  It needs no compiler; the compiler's own preprocessor
-agrees with it (checked with `-E` on the real compile command), it is just faster and reads the whole set.
-"""
+agrees with it (checked with `-E` on the real compile command), it is just faster and reads the whole set."""
 import re
 import subprocess
 import sys
@@ -29,31 +28,31 @@ NO_PREPROCESSOR = {
 
 def off_branch(text):
     """The source with `#if STRATA_LAMINAE` evaluated as false."""
-    out, state = [], []
+    kept, stack = [], []
     for line in text.splitlines(keepends=True):
         d = line.strip()
         if re.match(r"^#\s*if\s+STRATA_LAMINAE\s*$", d):
-            state.append({"ours": True, "emit": False})
+            stack.append({"ours": True, "emit": False})
             continue
         if re.match(r"^#\s*(if|ifdef|ifndef)\b", d):
-            state.append({"ours": False, "emit": True})
-        elif re.match(r"^#\s*(else|elif)\b", d) and state and state[-1]["ours"]:
-            state[-1]["emit"] = True
+            stack.append({"ours": False, "emit": True})
+        elif re.match(r"^#\s*(else|elif)\b", d) and stack and stack[-1]["ours"]:
+            stack[-1]["emit"] = True
             continue
-        elif re.match(r"^#\s*endif\b", d) and state:
-            if state.pop()["ours"]:
+        elif re.match(r"^#\s*endif\b", d) and stack:
+            if stack.pop()["ours"]:
                 continue
-        if all(s["emit"] for s in state):
-            out.append(line)
-    if state:
+        if all(frame["emit"] for frame in stack):
+            kept.append(line)
+    if stack:
         raise SystemExit("unbalanced conditionals")
-    return "".join(out)
+    return "".join(kept)
 
 
-def main():
+def check_off_tree():
     changed = subprocess.run(["git", "diff", "--name-only", BASE, "HEAD"],
                              capture_output=True, text=True, check=True).stdout.split()
-    bad = 0
+    mismatched = 0
     for path in changed:
         if path.startswith(LAYER_PREFIXES) or "/laminae_" in path or "/test_laminae_" in path:
             continue
@@ -63,20 +62,22 @@ def main():
         base = subprocess.run(["git", "show", f"{BASE}:{path}"], capture_output=True, text=True)
         if base.returncode != 0:          # a file this fork added outside the layer
             print(f"NEW   {path}")
-            bad += 1
+            mismatched += 1
             continue
         try:
             here = open(path, encoding="utf-8").read()
-        except (OSError, UnicodeDecodeError):
+        except (UnicodeDecodeError, OSError) as why_not:
+            print(f"skip  {path}   (not readable as text: {why_not})")
             continue
         if off_branch(here) == base.stdout:
             print(f"ok    {path}")
         else:
             print(f"DIFF  {path}   <- a hook changed an upstream line; put it back in an #else")
-            bad += 1
-    print(f"\n{'FAIL' if bad else 'PASS'}: {bad} file(s) differ from {BASE} with STRATA_LAMINAE off")
-    return 1 if bad else 0
+            mismatched += 1
+    verdict = "FAIL" if mismatched else "PASS"
+    print(f"\n{verdict}: {mismatched} file(s) differ from {BASE} with STRATA_LAMINAE off")
+    return 1 if mismatched else 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if "__main__" == __name__:   # run as a script: the exit status is the verdict
+    raise SystemExit(check_off_tree())

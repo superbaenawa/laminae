@@ -2658,7 +2658,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if STRATA_LAMINAE
                 if (rpub)
                     laminae::route_top10_publish_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm,
-                                                     hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr,
+                                                     hits_.d_res == nullptr ? nullptr : hits_.d_res + l * g.n_expert,
                                                      (int) g.n_expert, N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
                                                      rpub_mode >= 2, cs);
                 else
@@ -2912,7 +2912,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
 #if STRATA_LAMINAE
-            if (!pcie_off_) {   // with no PCIe share planned there is nothing to wait for: no flag-B wait, no staging
+            if (!pcie_path_dropped_) {   // with no PCIe share planned there is nothing to wait for: no flag-B wait, no staging
 #endif
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
@@ -2932,7 +2932,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
 #if STRATA_LAMINAE
-            if (!pcie_off_)
+            if (!pcie_path_dropped_)
 #endif
             grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
@@ -2979,21 +2979,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-#if STRATA_LAMINAE
-            cpu_in_combine = lam_combine_cpu_applies(dec_batch, (int) n, (int) K, dev_hits, N) && !sg_gated_[grp] &&
-                             laminae::combine_cpu_supported(m_ymiss_ + (size_t) tb * K * N, hit_out, shared_ + tb * N,
-                                                            bo_ + tb * N, N, K, n);
-            hits_in_combine = !cpu_in_combine && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+#if STRATA_LAMINAE
+            cpu_in_combine = lam_cpu_rows_in_combine(dec_batch, (int) n, (int) K, dev_hits, N, sg_gated_[grp],
+                                                     m_ymiss_ + (size_t) tb * K * N, hit_out, shared_ + tb * N,
+                                                     bo_ + tb * N);
+            if (cpu_in_combine) hits_in_combine = false;   // the combine takes the mapped rows, not a staged copy
             laminae::note_experts_rows(cpu_in_combine ? (laminae::wait_fuse_combine() ? 3 : 2)
                                                       : (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr ? 1 : 0),
                                        hits_in_combine);
             if (!cpu_in_combine && !hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
 #else
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
 #endif
@@ -3006,11 +3004,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if STRATA_LAMINAE
         laminae::note_combine_kind(cpu_in_combine ? 4 : sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0);
         if (cpu_in_combine) {
-            try {
-                laminae::combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
-                                           shared_ + tb * N, nullptr, bo_ + tb * N, N, n, cs,
-                                           laminae::wait_fuse_combine() ? m_flag_ : nullptr, ring);
-            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+            if (!laminae::combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1,
+                                            w_ + tb * K, shared_ + tb * N, nullptr, bo_ + tb * N, N, n, cs,
+                                            laminae::wait_fuse_combine() ? m_flag_ : nullptr, ring, err))
+                return false;
         } else
 #else
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
@@ -5151,7 +5148,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 #if STRATA_LAMINAE
     // set_pcie_off reaches this from the request path, where the host thread is on another card's current device
     // than this verifier's (a layer split: every stage's verifier is told at once).
-    const OnDevice on_device(device_);
+    const OnDevice while_dropping(device_);
 #endif
     dropped = 0;
     if (prelaunched_ != 0) {

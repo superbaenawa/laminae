@@ -2597,11 +2597,10 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     // when either says no, so this one call is the whole of that layer's entry here; everything below is the
     // layout the engine runs without it.  The type id is spelled out rather than taken from a trait member
     // because Q40Block and IQ4NLBlock are the same size and alignment - only the type itself tells them apart.
-    constexpr int laminae_type = std::is_same_v<Weight, Q40Block>     ?  2
-                               : std::is_same_v<Weight, Q50Block>     ?  6
-                               : std::is_same_v<Weight, Q80Block>     ?  8
-                               : std::is_same_v<Weight, IQ4NLBlock>   ? 20
-                                                                      : -1;
+    constexpr int laminae_type = std::is_same_v<Weight, Q40Block>   ?  2
+                               : std::is_same_v<Weight, Q50Block>   ?  6
+                               : std::is_same_v<Weight, Q80Block>   ?  8
+                               : std::is_same_v<Weight, IQ4NLBlock> ? 20 : -1;
     if (laminae::wave_mmvq(laminae_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         launch_check();
         return;

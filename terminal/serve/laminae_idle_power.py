@@ -9,23 +9,18 @@ This is a layer file: serve/server.py imports it inside a suppressed ImportError
 upstream behaviour exactly.  It changes the sampler the same way - by wrapping each reader's `ok()` rather
 than by editing Telemetry.sample, whose GPU block is guarded by `self.gpu.ok()` and nothing else.  Wrapping the
 readers is also the only form that is safe with the sampler thread running: it adds no state that has to be put
-back after the call.
-"""
+back after the call."""
 
 
 def pause_gpu_reads_while_unloaded(svc):
-    if getattr(svc, "backend", None) != "hip":
-        return
-    tel = getattr(svc, "telemetry", None)
-    if tel is None:
-        return
+    # Anything but an AMD card, or no telemetry yet, leaves nothing to wrap: getattr below then yields ().
+    tel = getattr(svc, "telemetry", None) if getattr(svc, "backend", None) == "hip" else None
 
     def paused():
         return bool(getattr(getattr(svc, "engine", None), "unloaded", False))
 
     for _, reader in getattr(tel, "gpus", ()):
         base_ok = getattr(reader, "ok", None)
-        if base_ok is None or getattr(reader, "_laminae_idle", False):
-            continue
-        reader.ok = lambda base_ok=base_ok: not paused() and base_ok()
-        reader._laminae_idle = True
+        if base_ok is not None and not getattr(reader, "_laminae_idle", False):
+            reader.ok = lambda base_ok=base_ok: not paused() and base_ok()
+            reader._laminae_idle = True

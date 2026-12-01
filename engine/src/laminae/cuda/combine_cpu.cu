@@ -1,15 +1,18 @@
 // src/laminae/cuda/combine_cpu.cu - STRATA_COMBINE_CPU / STRATA_WAIT_FUSE
 // (include/strata/laminae/combine_cpu.hpp).
 //
-// combine_cpu_k10_vec4 is combine_k10_vec4 (src/kernels/cuda/native_moe.cu) reading every part where the window
-// left it - the GPU's rows in `hit4` and the CPU's in the mapped buffer - instead of from a `parts` buffer that
-// copy_rows_from_mapped and moe_hit_add had to fill first.  Bitwise those two launches: copy_rows_from_mapped
-// writes +0.0 into a hit row and moe_hit_add then adds hit_out onto it, which is what `0.0f + h` is here; a CPU
-// row is the mapped bytes either way.
+// The engine reaches the same result in three launches: copy_rows_from_mapped stages the CPU experts' rows into a
+// `parts` buffer, moe_hit_add folds the GPU's rows onto it, and combine_k10_vec4 (src/kernels/cuda/native_moe.cu)
+// weights and sums.  The kernel below does it in ONE, reading each part where the window already left it: a GPU
+// rank straight out of `hit4`, a CPU rank straight out of the mapped buffer.  Bitwise the same numbers - staging
+// writes +0.0 into a hit row before the add, which is the `0.0f +` on the load here, and a CPU row is the mapped
+// bytes on either path - so what the fuse removes is two launches and a round trip, not an operation.
 //
-// STRATA_WAIT_FUSE (wait_flag != nullptr): the wait_flag_ge launch folded in as well.  Two things are
-// deliberately not the donor kernel's, both aimed at what made the upstream rows-wait a loss on a discrete PCIe
-// card:
+// WHAT MAY NOT MOVE: the weighted sum starts from rank 0 scaled, folds ranks 1.. by fmaf in rank order, and adds
+// the shared-expert vector last; the gate is computed with contraction off.  Anything else here is this layer's.
+//
+// STRATA_WAIT_FUSE (wait_flag != nullptr) folds in the wait_flag_ge launch as well.  Two things are deliberately
+// not the donor kernel's, both aimed at what made the upstream rows-wait a loss on a discrete PCIe card:
 //   - 128 threads a block, the width the combine this replaces already launches with, not 64: half as many
 //     blocks poll the host flag across PCIe for the same parallelism over the row
 //   - a block whose token routes no CPU row does not poll at all, and the blocks that do poll only after their
@@ -26,108 +29,151 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
+#include <string>
 
 namespace strata::laminae {
 namespace {
 
-// the donor's rank count: the kernel is written for exactly this many ranks (<= 16: the hit mask is an int)
-constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;
-static_assert(KU >= 1 && KU <= 16, "laminae combine: top-k must be 1..16");
+// The compiled model's top-k.  The kernel holds one part per rank in registers and one hit flag per rank in a
+// shared int, so the bound is what an int mask can carry.
+constexpr int kRanks = strata::core::kCompiledGeometry.n_expert_used;
+static_assert(kRanks >= 1 && kRanks <= 16, "laminae combine: top-k must be 1..16");
 
-template <bool GATED>
-__global__ void combine_cpu_k10_vec4(const volatile float4* cpu4, const float4* __restrict__ hit4,
-                                     const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
-                                     const float* __restrict__ weights, const float4* __restrict__ shared4,
-                                     const float* __restrict__ sg, float4* __restrict__ output4, int64_t n4,
-                                     const volatile uint32_t* wait_flag, uint32_t wait_value) {
-    const int64_t tk = blockIdx.y;
-    __shared__ int hit[KU];
-    __shared__ int want_cpu;
-    if (threadIdx.x == 0) want_cpu = 0;
-    __syncthreads();
-    if ((int) threadIdx.x < KU) {
-        const int row = (int) tk * KU + (int) threadIdx.x, c = *count;
-        int h = 0;
-        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
-        hit[threadIdx.x] = h;
-        if (!h) atomicOr(&want_cpu, 1);
+constexpr int kLanesPerBlock = 128;   // the width the combine this replaces already launches with
+
+__device__ __forceinline__ void sync_block() { __syncthreads(); }
+__device__ __forceinline__ void acquire_system() { __threadfence_system(); }
+__device__ __forceinline__ void spin_until(const volatile uint32_t* flag, uint32_t target) {
+    while (*flag < target) strata_spin_pause();
+}
+
+template <bool WITH_GATE>
+__global__ void fused_combine(const volatile float4* mapped, const float4* __restrict__ resident,
+                              const int32_t* __restrict__ resident_rows, const int32_t* __restrict__ resident_count,
+                              const float* __restrict__ weight, const float4* __restrict__ shared,
+                              const float* __restrict__ gate, float4* __restrict__ out, int64_t vec_len,
+                              const volatile uint32_t* wait_flag, uint32_t wait_value) {
+    const int64_t token = blockIdx.y;
+
+    // Which of this token's ranks the GPU already computed.  One lane per rank scans the hit list; a rank that is
+    // not in it has to come from the mapped buffer, which is what makes the block wait on the host.
+    __shared__ int on_gpu[kRanks];
+    __shared__ int needs_host;
+    if (threadIdx.x == 0) needs_host = 0;
+    sync_block();
+    if (int(threadIdx.x) < kRanks) {
+        const int rank_row = int(token) * kRanks + int(threadIdx.x);
+        const int listed = *resident_count;
+        int already = 0;
+        for (int i = 0; i < listed; ++i) already |= resident_rows[i] == rank_row;
+        on_gpu[threadIdx.x] = already;
+        if (!already) atomicOr(&needs_host, 1);
     }
-    __syncthreads();
-    const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const bool live = c4 < n4;
-    float4 p[KU];
+    sync_block();
+
+    const int64_t vec = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool in_range = vec < vec_len;
+
+    // The VRAM parts first: they do not depend on the host flag, so their latency overlaps the poll below.
+    float4 part[kRanks];
 #pragma unroll
-    for (int e = 0; e < KU; ++e)
-        if (live && hit[e]) {
-            const float4 h = hit4[(tk * KU + e) * n4 + c4];
-            p[e] = make_float4(0.0f + h.x, 0.0f + h.y, 0.0f + h.z, 0.0f + h.w);
+    for (int e = 0; e < kRanks; ++e) {
+        if (in_range && on_gpu[e]) {
+            const float4 got = resident[(token * kRanks + e) * vec_len + vec];
+            part[e] = make_float4(0.0f + got.x, 0.0f + got.y, 0.0f + got.z, 0.0f + got.w);
         }
-    // the host flag, after the reads that do not need it; a token with no CPU row never looks at it
-    if (wait_flag != nullptr && want_cpu && threadIdx.x == 0) {
-        while (*wait_flag < wait_value) strata_spin_pause();
-        __threadfence_system();
     }
-    __syncthreads();
-    if (wait_flag != nullptr && want_cpu) __threadfence_system();   // every wave's acquire of the mapped rows
-    if (!live) return;
-#pragma unroll
-    for (int e = 0; e < KU; ++e)
-        if (!hit[e]) p[e] = const_cast<const float4*>(cpu4)[(tk * KU + e) * n4 + c4];
-    weights += tk * KU;
-    const float w0 = __ldg(weights + 0);
-    float4 sum = make_float4(p[0].x * w0, p[0].y * w0, p[0].z * w0, p[0].w * w0);
-#pragma unroll
-    for (int e = 1; e < KU; ++e) {
-        const float w = __ldg(weights + e);
-        sum.x = fmaf(p[e].x, w, sum.x);
-        sum.y = fmaf(p[e].y, w, sum.y);
-        sum.z = fmaf(p[e].z, w, sum.z);
-        sum.w = fmaf(p[e].w, w, sum.w);
+
+    if (wait_flag != nullptr && needs_host && threadIdx.x == 0) {
+        spin_until(wait_flag, wait_value);
+        acquire_system();
     }
-    float4 sh = shared4[tk * n4 + c4];
-    if constexpr (GATED) {
+    sync_block();
+    if (wait_flag != nullptr && needs_host) acquire_system();   // every wave acquires the mapped rows for itself
+    if (!in_range) return;
+
+#pragma unroll
+    for (int e = 0; e < kRanks; ++e) {
+        if (!on_gpu[e]) part[e] = const_cast<const float4*>(mapped)[(token * kRanks + e) * vec_len + vec];
+    }
+
+    // Rank 0 scaled, then ranks 1.. by fmaf in rank order.
+    weight += token * kRanks;
+    const float w0 = __ldg(weight + 0);
+    float4 acc = make_float4(part[0].x * w0, part[0].y * w0, part[0].z * w0, part[0].w * w0);
+#pragma unroll
+    for (int e = 1; e < kRanks; ++e) {
+        const float we = __ldg(weight + e);
+        acc.x = fmaf(part[e].x, we, acc.x);
+        acc.y = fmaf(part[e].y, we, acc.y);
+        acc.z = fmaf(part[e].z, we, acc.z);
+        acc.w = fmaf(part[e].w, we, acc.w);
+    }
+
+    float4 side = shared[token * vec_len + vec];
+    if constexpr (WITH_GATE) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
-        sh.x *= g; sh.y *= g; sh.z *= g; sh.w *= g;
-        sum.x += sh.x; sum.y += sh.y; sum.z += sh.z; sum.w += sh.w;
+        const float sigmoid = __fdividef(1.0f, 1.0f + __expf(-gate[token]));
+        side.x *= sigmoid;
+        side.y *= sigmoid;
+        side.z *= sigmoid;
+        side.w *= sigmoid;
+        acc.x += side.x;
+        acc.y += side.y;
+        acc.z += side.z;
+        acc.w += side.w;
     } else {
-        sum.x += sh.x; sum.y += sh.y; sum.z += sh.z; sum.w += sh.w;
+        acc.x += side.x;
+        acc.y += side.y;
+        acc.z += side.z;
+        acc.w += side.w;
     }
-    output4[tk * n4 + c4] = sum;
+    out[token * vec_len + vec] = acc;
 }
 
 }  // namespace
 
-bool combine_cpu_supported(const float* cpu, const float* hit, const float* shared, const float* output,
-                           int64_t n_embd, int64_t k, int n_tok) {
-    return k == KU && n_tok >= 1 && n_embd > 0 && (n_embd & 3) == 0 && cpu != nullptr && hit != nullptr &&
-           shared != nullptr && output != nullptr &&
-           ((((uintptr_t) cpu | (uintptr_t) hit | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0);
+bool combine_cpu_supported(const float* host_rows, const float* gpu_rows, const float* side_rows,
+                           const float* dst, int64_t row_len, int64_t k, int tokens) {
+    if (k != kRanks || tokens < 1 || row_len <= 0 || (row_len & 3) != 0) return false;
+    if (host_rows == nullptr || gpu_rows == nullptr || side_rows == nullptr || dst == nullptr) return false;
+    const uintptr_t ends = uintptr_t(host_rows) | uintptr_t(gpu_rows) | uintptr_t(side_rows) | uintptr_t(dst);
+    return (ends & 15u) == 0;
 }
 
-void combine_multi_cpu(const float* cpu, const float* hit, const int32_t* hit_rows, const int32_t* count,
-                       const float* weights, const float* shared, const float* shared_gate, float* output,
-                       int64_t n_embd, int n_tok, void* stream, const uint32_t* wait_flag, uint32_t wait_value) {
-    if (!stream || !combine_cpu_supported(cpu, hit, shared, output, n_embd, KU, n_tok))
-        throw std::invalid_argument("native MoE combine (cpu rows) requires a stream, 10 ranks, aligned rows of a width of 4s");
-    const int64_t n4 = n_embd >> 2;
-    const dim3 grid(unsigned((n4 + 127) / 128), (unsigned) n_tok);
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (shared_gate != nullptr)
-        combine_cpu_k10_vec4<true><<<grid, 128, 0, st>>>(
-            reinterpret_cast<const volatile float4*>(cpu), reinterpret_cast<const float4*>(hit), hit_rows, count,
-            weights, reinterpret_cast<const float4*>(shared), shared_gate, reinterpret_cast<float4*>(output), n4,
-            reinterpret_cast<const volatile uint32_t*>(wait_flag), wait_value);
-    else
-        combine_cpu_k10_vec4<false><<<grid, 128, 0, st>>>(
-            reinterpret_cast<const volatile float4*>(cpu), reinterpret_cast<const float4*>(hit), hit_rows, count,
-            weights, reinterpret_cast<const float4*>(shared), nullptr, reinterpret_cast<float4*>(output), n4,
-            reinterpret_cast<const volatile uint32_t*>(wait_flag), wait_value);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+bool combine_multi_cpu(const float* host_rows, const float* gpu_rows, const int32_t* gpu_row_ids,
+                       const int32_t* gpu_row_count, const float* rank_weight, const float* side_rows,
+                       const float* side_gate, float* dst, int64_t row_len, int tokens, void* queue,
+                       const uint32_t* host_flag, uint32_t host_target, std::string& why) {
+    if (queue == nullptr || !combine_cpu_supported(host_rows, gpu_rows, side_rows, dst, row_len, kRanks, tokens)) {
+        why = "verify combine: the cpu-row combine needs a stream, 10 ranks and aligned rows a multiple of 4 wide";
+        return false;
+    }
+    const int64_t vec_len = row_len >> 2;
+    const dim3 grid(unsigned((vec_len + kLanesPerBlock - 1) / kLanesPerBlock), unsigned(tokens));
+    const auto on = static_cast<cudaStream_t>(queue);
+    const auto* mapped = reinterpret_cast<const volatile float4*>(host_rows);
+    const auto* resident = reinterpret_cast<const float4*>(gpu_rows);
+    const auto* side = reinterpret_cast<const float4*>(side_rows);
+    auto* out = reinterpret_cast<float4*>(dst);
+    const auto* flag = reinterpret_cast<const volatile uint32_t*>(host_flag);
+    if (side_gate != nullptr) {
+        fused_combine<true><<<grid, kLanesPerBlock, 0, on>>>(mapped, resident, gpu_row_ids, gpu_row_count,
+                                                             rank_weight, side, side_gate, out, vec_len, flag,
+                                                             host_target);
+    } else {
+        fused_combine<false><<<grid, kLanesPerBlock, 0, on>>>(mapped, resident, gpu_row_ids, gpu_row_count,
+                                                              rank_weight, side, nullptr, out, vec_len, flag,
+                                                              host_target);
+    }
+    const auto launched = cudaGetLastError();
+    if (launched != cudaSuccess) {
+        why = std::string("verify combine: ") + cudaGetErrorString(launched);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace strata::laminae

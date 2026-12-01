@@ -85,18 +85,18 @@ namespace {
 
 // ---- the environment the test owns -------------------------------------------------------------------------
 
-void set_env(const char* name, const char* value) {
+void put_env(const char* key, const char* text) {
 #if defined(_WIN32)
-    _putenv_s(name, value);
+    _putenv_s(key, text);
 #else
-    setenv(name, value, 1);
+    setenv(key, text, 1);
 #endif
 }
-void clear_env(const char* name) {
+void drop_env(const char* key) {
 #if defined(_WIN32)
-    _putenv_s(name, "");
+    _putenv_s(key, "");
 #else
-    unsetenv(name);
+    unsetenv(key);
 #endif
 }
 
@@ -105,25 +105,25 @@ void clear_env(const char* name) {
 // at call time in native_mmvq.cu / rdna_mmvq.cu / wave_mmvq.cu, so setting them here is in time; the one
 // namespace-scope read in those files (g_wave_off) is native_mmvq.cu's gfx906 arm, which this is not built for.
 void fix_environment(const char* wave_mode, int tsum, bool rows1) {
-    set_env("STRATA_RDNA_MMVQ_WAVE", wave_mode);   // the switch under test
-    clear_env("STRATA_MMVQ_R");                    // modes 1 and 2 only here; stated, not assumed (see header)
-    clear_env("STRATA_MMVQ_WAVE");                 // the gfx906 switch; no effect here, cleared so it cannot be read
-    set_env("STRATA_TSUM", tsum ? "1" : "0");      // the generic kernel's tail: warp_sum or s26ts::tsum
-    if (rows1) set_env("STRATA_NO_MMVQ_ROWS2", "1");
-    else clear_env("STRATA_NO_MMVQ_ROWS2");
-    set_env("STRATA_B6_MMVQ_ROWS", "0");           // b6_launch is launch_multi_n's first branch
-    set_env("STRATA_Q80_ROWS1", "0");
-    set_env("STRATA_RDNA_Q80_WMMA", "0");          // else Q8_0 with >= 8 columns leaves small_mmvq
-    set_env("STRATA_RDNA_Q6K", "0");
-    set_env("STRATA_HIP_FAST_DEC", "0");           // a gfx1100 default that turns rdna_q6k_enabled on
-    set_env("STRATA_DENSE_I8_TC", "0");             // native_mmvq's FIRST branch, before the type switch
-    clear_env("STRATA_DENSE_I8_TC_MIN_T");
-    set_env("STRATA_Q8_PACKED", "0");
-    set_env("STRATA_Q6_PACKED", "0");
-    set_env("STRATA_LFUSE", "0");
-    set_env("STRATA_DF_PDL", "0");
-    set_env("STRATA_Q8_V70", "0");
-    set_env("STRATA_Q8_INPLACE", "0");
+    put_env("STRATA_RDNA_MMVQ_WAVE", wave_mode);   // the switch under test
+    drop_env("STRATA_MMVQ_R");                    // modes 1 and 2 only here; stated, not assumed (see header)
+    drop_env("STRATA_MMVQ_WAVE");                 // the gfx906 switch; no effect here, cleared so it cannot be read
+    put_env("STRATA_TSUM", tsum ? "1" : "0");      // the generic kernel's tail: warp_sum or s26ts::tsum
+    if (rows1) put_env("STRATA_NO_MMVQ_ROWS2", "1");
+    else drop_env("STRATA_NO_MMVQ_ROWS2");
+    put_env("STRATA_B6_MMVQ_ROWS", "0");           // b6_launch is launch_multi_n's first branch
+    put_env("STRATA_Q80_ROWS1", "0");
+    put_env("STRATA_RDNA_Q80_WMMA", "0");          // else Q8_0 with >= 8 columns leaves small_mmvq
+    put_env("STRATA_RDNA_Q6K", "0");
+    put_env("STRATA_HIP_FAST_DEC", "0");           // a gfx1100 default that turns rdna_q6k_enabled on
+    put_env("STRATA_DENSE_I8_TC", "0");             // native_mmvq's FIRST branch, before the type switch
+    drop_env("STRATA_DENSE_I8_TC_MIN_T");
+    put_env("STRATA_Q8_PACKED", "0");
+    put_env("STRATA_Q6_PACKED", "0");
+    put_env("STRATA_LFUSE", "0");
+    put_env("STRATA_DF_PDL", "0");
+    put_env("STRATA_Q8_V70", "0");
+    put_env("STRATA_Q8_INPLACE", "0");
 }
 
 const char* const FIXED_NAMES[] = {
@@ -135,21 +135,21 @@ const char* const FIXED_NAMES[] = {
 
 void print_environment() {
     std::printf("fixed environment:");
-    for (const char* n : FIXED_NAMES) {
-        const char* v = std::getenv(n);
-        std::printf(" %s=%s", n, v ? v : "<unset>");
+    for (const char* key : FIXED_NAMES) {
+        const char* set = std::getenv(key);
+        std::printf(" %s=%s", key, set != nullptr ? set : "<unset>");
     }
-    std::printf("\n");
+    std::putchar('\n');
 }
 
 // ---- the cases ---------------------------------------------------------------------------------------------
 
-struct Case {
-    const char* name;
-    int type;          // stable GGML type id, from the list in native_mmvq.hpp
-    int block_bytes;   // bytes of one 32-element weight block in native_mmvq.cu's block structs
-    int n_in;
-    int n_out;
+struct Trial {
+    const char* label;
+    int ggml_fmt;      // stable GGML type id, from the list in native_mmvq.hpp
+    int bytes_per_block;   // bytes of one 32-element weight block in native_mmvq.cu's block structs
+    int cols_in;
+    int rows_out;
 };
 
 // The four 32-element formats small_mmvq serves (native_q4_0_mmvq, native_q5_0_mmvq, native_q8_0_mmvq,
@@ -169,7 +169,7 @@ const Format FORMATS[] = {
 // rejected ones are the control group that must keep the layout they had.  Restated here on purpose - a test
 // states its own expectation rather than asking the code under test what it expects.
 struct Shape { int n_in, n_out; };
-const Shape SHAPES[] = {
+const Shape kShapes[] = {
     {1024, 512},    // admitted: n_in <= 1024.  Also the one-column kernel's SmallK arm for Qi = 4 (n_in/32 < BPI)
     {2048, 2048},   // admitted: n_in <= 2560 and n_out >= 1024
     {2560, 1024},   // admitted: both bounds exactly on their edge
@@ -185,17 +185,17 @@ constexpr int MAX_T = STRATA_VERIFY_MAX_T;
 
 // ---- dump format -------------------------------------------------------------------------------------------
 
-constexpr char MAGIC[8] = {'S', 'W', 'A', 'V', 'E', 'P', '0', '1'};
+constexpr char kMagic[8] = {'S', 'W', 'A', 'V', 'E', 'P', '0', '1'};
 
-struct Header {
-    char magic[8];
+struct DumpHeader {
+    char tag[8];
     uint32_t verify_max_t;
     uint32_t n_formats;
     uint32_t n_shapes;
     uint32_t tsum;
     uint32_t rows1;
     uint32_t mode;       // 0 for the reference arm
-    uint32_t reserved;
+    uint32_t spare;
 };
 
 struct Record {           // one (format, shape, ncols)
@@ -209,40 +209,48 @@ struct Record {           // one (format, shape, ncols)
 constexpr uint32_t RECORD_TAG = 0x57415645u;
 
 uint64_t fnv1a(const void* data, std::size_t bytes) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t h = 1469598103934665603ull;
+    const auto* byte = static_cast<const uint8_t*>(data);
+    uint64_t rolling = 1469598103934665603ull;
     for (std::size_t i = 0; i < bytes; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
+        rolling ^= byte[i];
+        rolling *= 1099511628211ull;
     }
-    return h;
+    return rolling;
 }
 
 // ---- helpers -----------------------------------------------------------------------------------------------
 
-bool ck(cudaError_t e, const char* what) {
-    if (e == cudaSuccess) return true;
-    std::printf("GPU: %s: %s\n", what, cudaGetErrorString(e));
-    return false;
+bool gpu_ok(cudaError_t status, const char* what) {
+    const bool fine = status == cudaSuccess;
+    if (!fine) std::printf("GPU: %s: %s\n", what, cudaGetErrorString(status));
+    return fine;
 }
 
 // a normal fp16 in +-[2^-10, 2^-5): exponent field 5..9 (bias 15), any mantissa, either sign
-uint16_t sane_half(std::mt19937& rng) {
-    const uint32_t r = rng();
-    return (uint16_t) (((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
+uint16_t modest_half(std::mt19937& rng) {
+    const uint32_t draw = rng();
+    return (uint16_t) (((draw >> 31) << 15) | ((5u + (draw >> 10) % 5u) << 10) | (draw & 0x3ffu));
+}
+
+// The two spellings this test takes, printed where an argument is not one of them.
+int print_usage() {
+    std::printf("usage: mmvq_wave_parity --mode 0 --dump FILE [--tsum 0|1] [--rows1]\n"
+                "       mmvq_wave_parity --mode 1|2|3 --ref FILE --expect same|screen|differ "
+                "[--tsum 0|1] [--rows1]\n");
+    return 2;
 }
 
 struct Diff {
     long long compared = 0;
     long long bits = 0;        // outputs whose 32 bits differ
-    long long nonfinite = 0;
+    long long not_finite = 0;
     int first_index = -1;
     uint32_t first_ref = 0, first_got = 0;
 };
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char* argv[]) {
     const char* mode = nullptr;
     const char* dump_path = nullptr;
     const char* ref_path = nullptr;
@@ -250,21 +258,16 @@ int main(int argc, char** argv) {
     int tsum = 1;        // the gfx1100 default (core/gfx11_extra.hpp)
     bool rows1 = false;  // the operational default: launch_multi_n's two-rows-per-block arm
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
+    for (int i = 1; i < argc; i += 1) {
+        const std::string flag = argv[i];
         const char* next = i + 1 < argc ? argv[i + 1] : nullptr;
-        if (a == "--mode" && next) { mode = next; ++i; }
-        else if (a == "--dump" && next) { dump_path = next; ++i; }
-        else if (a == "--ref" && next) { ref_path = next; ++i; }
-        else if (a == "--expect" && next) { expect = next; ++i; }
-        else if (a == "--tsum" && next) { tsum = std::atoi(next) != 0; ++i; }
-        else if (a == "--rows1") { rows1 = true; }
-        else {
-            std::printf("usage: mmvq_wave_parity --mode 0 --dump FILE [--tsum 0|1] [--rows1]\n"
-                        "       mmvq_wave_parity --mode 1|2|3 --ref FILE --expect same|screen|differ "
-                        "[--tsum 0|1] [--rows1]\n");
-            return 2;
-        }
+        if (flag == "--mode" && next) { mode = next; i += 1; }
+        else if (flag == "--dump" && next) { dump_path = next; i += 1; }
+        else if (flag == "--ref" && next) { ref_path = next; i += 1; }
+        else if (flag == "--expect" && next) { expect = next; i += 1; }
+        else if (flag == "--tsum" && next) { tsum = std::atoi(next) != 0; i += 1; }
+        else if (flag == "--rows1") { rows1 = true; }
+        else return print_usage();
     }
     if (!mode || (!dump_path && !ref_path) || (dump_path && ref_path) || (ref_path && expect.empty())) {
         std::printf("mmvq_wave_parity: --mode plus exactly one of --dump (the reference arm) or "
@@ -302,37 +305,37 @@ int main(int argc, char** argv) {
     if (dump_path) {
         out = std::fopen(dump_path, "wb");
         if (!out) { std::printf("mmvq_wave_parity: cannot write %s\n", dump_path); return 2; }
-        Header h{};
-        std::memcpy(h.magic, MAGIC, sizeof h.magic);
-        h.verify_max_t = (uint32_t) MAX_T;
-        h.n_formats = (uint32_t) (sizeof FORMATS / sizeof FORMATS[0]);
-        h.n_shapes = (uint32_t) (sizeof SHAPES / sizeof SHAPES[0]);
-        h.tsum = (uint32_t) tsum;
-        h.rows1 = rows1 ? 1u : 0u;
-        h.mode = 0;
-        if (std::fwrite(&h, sizeof h, 1, out) != 1) { std::printf("mmvq_wave_parity: short write\n"); return 2; }
+        DumpHeader head{};
+        std::memcpy(head.tag, kMagic, sizeof head.tag);
+        head.verify_max_t = (uint32_t) MAX_T;
+        head.n_formats = (uint32_t) (sizeof FORMATS / sizeof FORMATS[0]);
+        head.n_shapes = (uint32_t) (sizeof kShapes / sizeof kShapes[0]);
+        head.tsum = (uint32_t) tsum;
+        head.rows1 = rows1 ? 1u : 0u;
+        head.mode = 0;
+        if (std::fwrite(&head, sizeof head, 1, out) != 1) { std::printf("mmvq_wave_parity: short write\n"); return 2; }
     } else {
         in = std::fopen(ref_path, "rb");
         if (!in) { std::printf("mmvq_wave_parity: cannot read %s\n", ref_path); return 2; }
-        Header h{};
-        if (std::fread(&h, sizeof h, 1, in) != 1 || std::memcmp(h.magic, MAGIC, sizeof h.magic) != 0) {
+        DumpHeader head{};
+        if (std::fread(&head, sizeof head, 1, in) != 1 || std::memcmp(head.tag, kMagic, sizeof head.tag) != 0) {
             std::printf("mmvq_wave_parity: %s is not a reference dump of this test\n", ref_path);
             return 2;
         }
-        if (h.verify_max_t != (uint32_t) MAX_T || h.n_formats != sizeof FORMATS / sizeof FORMATS[0] ||
-            h.n_shapes != sizeof SHAPES / sizeof SHAPES[0] || h.tsum != (uint32_t) tsum ||
-            h.rows1 != (rows1 ? 1u : 0u) || h.mode != 0) {
+        if (head.verify_max_t != (uint32_t) MAX_T || head.n_formats != sizeof FORMATS / sizeof FORMATS[0] ||
+            head.n_shapes != sizeof kShapes / sizeof kShapes[0] || head.tsum != (uint32_t) tsum ||
+            head.rows1 != (rows1 ? 1u : 0u) || head.mode != 0) {
             std::printf("mmvq_wave_parity: %s was produced by a different configuration (window %u vs %d, "
                         "%u formats, %u shapes, STRATA_TSUM=%u vs %d, rows1=%u vs %d, mode %u): the two arms must "
                         "differ in STRATA_RDNA_MMVQ_WAVE and nothing else\n",
-                        ref_path, h.verify_max_t, MAX_T, h.n_formats, h.n_shapes, h.tsum, tsum, h.rows1,
-                        rows1 ? 1 : 0, h.mode);
+                        ref_path, head.verify_max_t, MAX_T, head.n_formats, head.n_shapes, head.tsum, tsum, head.rows1,
+                        rows1 ? 1 : 0, head.mode);
             return 2;
         }
     }
 
-    cudaStream_t s;
-    if (!ck(cudaStreamCreate(&s), "stream create")) return 2;
+    cudaStream_t queue = nullptr;
+    if (!gpu_ok(cudaStreamCreate(&queue), "stream create")) return 2;
 
     int failures = 0, errors = 0;
     long long total_compared = 0, total_bits = 0, total_nonfinite = 0;
@@ -343,102 +346,103 @@ int main(int argc, char** argv) {
         if (!strata::kernels::native_mmvq_supported(f.type)) {
             std::printf("%-8s: native_mmvq_supported() says no; this test is for the formats small_mmvq serves\n",
                         f.name);
-            ++errors;
+            errors += 1;
             continue;
         }
-        for (const Shape& sh : SHAPES) {
-            const Case c{f.name, f.type, f.block_bytes, sh.n_in, sh.n_out};
-            const bool admitted = shape_admitted(c.n_in, c.n_out);
+        for (const Shape& sh : kShapes) {
+            const Trial c{f.name, f.type, f.block_bytes, sh.n_in, sh.n_out};
+            const bool admitted = shape_admitted(c.cols_in, c.rows_out);
 
             // One weight matrix per case, reused by every column count: regenerating it per column count would
             // cost far more host time than the kernels themselves.
-            const std::size_t wbytes = strata::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
-            const std::size_t n_blocks = (std::size_t) c.n_out * (std::size_t) (c.n_in / 32);
-            if (n_blocks * (std::size_t) c.block_bytes != wbytes) {
+            const std::size_t wbytes = strata::kernels::native_mmvq_weight_bytes(c.ggml_fmt, c.cols_in, c.rows_out);
+            const std::size_t n_blocks = (std::size_t) c.rows_out * (std::size_t) (c.cols_in / 32);
+            if (n_blocks * (std::size_t) c.bytes_per_block != wbytes) {
                 std::printf("%-8s %6d %6d: %zu blocks of %d bytes are not the %zu weight bytes native_mmvq "
-                            "expects\n", c.name, c.n_in, c.n_out, n_blocks, c.block_bytes, wbytes);
-                ++errors;
+                            "expects\n", c.label, c.cols_in, c.rows_out, n_blocks, c.bytes_per_block, wbytes);
+                errors += 1;
                 continue;
             }
-            std::mt19937 wrng(90210u + (unsigned) c.type * 7919u + (unsigned) c.n_in * 31u + (unsigned) c.n_out);
-            std::vector<uint8_t> w(wbytes);
+            std::mt19937 wrng(90210u + (unsigned) c.ggml_fmt * 7919u + (unsigned) c.cols_in * 31u + (unsigned) c.rows_out);
+            std::vector<uint8_t> weights(wbytes);
             for (std::size_t i = 0; i + 4 <= wbytes; i += 4) {
                 const uint32_t r = wrng();
-                std::memcpy(&w[i], &r, 4);
+                std::memcpy(&weights[i], &r, 4);
             }
-            for (std::size_t i = wbytes & ~std::size_t(3); i < wbytes; ++i) w[i] = (uint8_t) (wrng() & 0xff);
+            for (std::size_t i = wbytes & ~std::size_t(3); i < wbytes; ++i) weights[i] = (uint8_t) (wrng() & 0xff);
             for (std::size_t k = 0; k < n_blocks; ++k) {   // the fp16 `d` at offset 0 of every block struct
-                const uint16_t h = sane_half(wrng);
-                std::memcpy(&w[k * (std::size_t) c.block_bytes], &h, 2);
+                const uint16_t h = modest_half(wrng);
+                std::memcpy(&weights[k * (std::size_t) c.bytes_per_block], &h, 2);
             }
-            const uint64_t w_hash = fnv1a(w.data(), wbytes);
+            const uint64_t w_hash = fnv1a(weights.data(), wbytes);
 
-            void* dw = nullptr;
-            if (!ck(cudaMalloc(&dw, wbytes), "malloc w") ||
-                !ck(cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice), "copy w"))
+            void* d_weights = nullptr;
+            if (!gpu_ok(cudaMalloc(&d_weights, wbytes), "malloc w") ||
+                !gpu_ok(cudaMemcpy(d_weights, weights.data(), wbytes, cudaMemcpyHostToDevice), "copy w"))
                 return 2;
 
             long long case_bits = 0;
             bool case_ok = true;
             for (int T = 1; T <= MAX_T; ++T) {
-                const std::size_t qall = strata::kernels::native_q8_1_bytes(c.n_in, T);
-                std::mt19937 xrng(4242u + (unsigned) c.type * 97u + (unsigned) c.n_in + (unsigned) c.n_out * 13u +
+                const std::size_t qall = strata::kernels::native_q8_1_bytes(c.cols_in, T);
+                std::mt19937 xrng(4242u + (unsigned) c.ggml_fmt * 97u + (unsigned) c.cols_in + (unsigned) c.rows_out * 13u +
                                   (unsigned) T * 1000003u);
-                std::vector<float> x((std::size_t) T * c.n_in);
-                std::normal_distribution<float> nd(0.f, 1.f);
-                for (auto& v : x) v = nd(xrng);
-                const uint64_t x_hash = fnv1a(x.data(), x.size() * sizeof(float));
+                std::vector<float> acts((std::size_t) T * c.cols_in);
+                std::normal_distribution<float> bell(0.0f, 1.0f);
+                for (auto& value : acts) value = bell(xrng);
+                const uint64_t x_hash = fnv1a(acts.data(), acts.size() * sizeof(float));
 
-                void* xq = nullptr;
-                float* dx = nullptr;
-                float* dy = nullptr;
-                const std::size_t ybytes = (std::size_t) T * c.n_out * sizeof(float);
-                if (!ck(cudaMalloc(&xq, qall), "malloc xq") || !ck(cudaMalloc(&dx, x.size() * 4), "malloc x") ||
-                    !ck(cudaMalloc(&dy, ybytes), "malloc y") ||
-                    !ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x") ||
+                void* d_q8 = nullptr;
+                float* d_acts = nullptr;
+                float* d_result = nullptr;
+                const std::size_t ybytes = (std::size_t) T * c.rows_out * sizeof(float);
+                if (!gpu_ok(cudaMalloc(&d_q8, qall), "malloc xq") || !gpu_ok(cudaMalloc(&d_acts, acts.size() * 4), "malloc x") ||
+                    !gpu_ok(cudaMalloc(&d_result, ybytes), "malloc y") ||
+                    !gpu_ok(cudaMemcpy(d_acts, acts.data(), acts.size() * 4, cudaMemcpyHostToDevice), "copy x") ||
                     // poisoned with NaN, not a finite pattern: an output no kernel wrote then shows up in the
                     // non-finite count instead of comparing equal in both arms
-                    !ck(cudaMemset(dy, 0xff, ybytes), "poison y"))
+                    !gpu_ok(cudaMemset(d_result, 0xff, ybytes), "poison y"))
                     return 2;
 
                 // ONE quantization: it is not what is under test, and its bytes are hashed into the dump so the
                 // two processes cannot silently feed the kernels different activations.
-                strata::kernels::quantize_q8_1_rows(dx, T, c.n_in, xq, s);
-                if (!ck(cudaStreamSynchronize(s), "quantize")) return 2;
+                strata::kernels::quantize_q8_1_rows(d_acts, T, c.cols_in, d_q8, queue);
+                if (!gpu_ok(cudaStreamSynchronize(queue), "quantize")) return 2;
                 std::vector<uint8_t> xq_host(qall);
-                if (!ck(cudaMemcpy(xq_host.data(), xq, qall, cudaMemcpyDeviceToHost), "read xq")) return 2;
+                if (!gpu_ok(cudaMemcpy(xq_host.data(), d_q8, qall, cudaMemcpyDeviceToHost), "read xq")) return 2;
                 const uint64_t xq_hash = fnv1a(xq_host.data(), qall);
 
-                bool launched = true;
-                try {
-                    strata::kernels::native_mmvq(c.type, dw, xq, dy, c.n_in, c.n_out, T, s);
-                } catch (const std::exception& e) {
-                    std::printf("%-8s %6d %6d %4s %4d: %s\n", c.name, c.n_in, c.n_out, admitted ? "in" : "out", T,
-                                e.what());
-                    launched = false;
-                    ++errors;
+                bool launched_ok = true;
+                try { strata::kernels::native_mmvq(c.ggml_fmt, d_weights, d_q8, d_result, c.cols_in, c.rows_out, T, queue); }
+                catch (const std::exception& problem) {
+                    std::printf("%-8s %6d %6d %4s %4d: %s\n", c.label, c.cols_in, c.rows_out,
+                                admitted ? "in" : "out", T, problem.what());
+                    launched_ok = false;
+                    errors += 1;
                     case_ok = false;
                 }
-                if (launched && !ck(cudaStreamSynchronize(s), "mmvq")) return 2;
+                if (launched_ok && !gpu_ok(cudaStreamSynchronize(queue), "mmvq")) return 2;
 
-                std::vector<uint32_t> got((std::size_t) T * c.n_out);
-                if (launched &&
-                    !ck(cudaMemcpy(got.data(), dy, ybytes, cudaMemcpyDeviceToHost), "read y"))
+                std::vector<uint32_t> got((std::size_t) T * c.rows_out);
+                if (launched_ok && !gpu_ok(cudaMemcpy(got.data(), d_result, ybytes, cudaMemcpyDeviceToHost), "read y")) {
                     return 2;
+                }
 
-                (void) cudaFree(xq); (void) cudaFree(dx); (void) cudaFree(dy);
-                if (!launched) continue;
+                static_cast<void>(cudaFree(d_q8));
+                static_cast<void>(cudaFree(d_acts));
+                static_cast<void>(cudaFree(d_result));
+                if (!launched_ok) continue;
 
                 Diff d;
                 d.compared = (long long) got.size();
                 for (uint32_t bits : got) {
-                    float v;
-                    std::memcpy(&v, &bits, 4);
-                    if (!std::isfinite(v)) ++d.nonfinite;
+                    float as_float = 0.0f;
+                    std::memcpy(&as_float, &bits, 4);
+                    if (!std::isfinite(as_float)) d.not_finite += 1;
                 }
 
-                if (out) {
-                    Record r{RECORD_TAG, c.type, c.n_in, c.n_out, T, w_hash, x_hash, xq_hash, got.size()};
+                if (out != nullptr) {
+                    Record r{RECORD_TAG, c.ggml_fmt, c.cols_in, c.rows_out, T, w_hash, x_hash, xq_hash, got.size()};
                     if (std::fwrite(&r, sizeof r, 1, out) != 1 ||
                         std::fwrite(got.data(), sizeof(uint32_t), got.size(), out) != got.size()) {
                         std::printf("mmvq_wave_parity: short write to the dump\n");
@@ -448,21 +452,21 @@ int main(int argc, char** argv) {
                     Record r{};
                     if (std::fread(&r, sizeof r, 1, in) != 1 || r.tag != RECORD_TAG) {
                         std::printf("mmvq_wave_parity: the reference dump ends early or is corrupt at %s "
-                                    "%d x %d T=%d\n", c.name, c.n_in, c.n_out, T);
+                                    "%d x %d T=%d\n", c.label, c.cols_in, c.rows_out, T);
                         return 2;
                     }
-                    if (r.type != c.type || r.n_in != c.n_in || r.n_out != c.n_out || r.ncols != T ||
+                    if (r.type != c.ggml_fmt || r.n_in != c.cols_in || r.n_out != c.rows_out || r.ncols != T ||
                         r.n_vals != got.size()) {
                         std::printf("mmvq_wave_parity: the reference dump's case order differs (expected %s "
                                     "%d x %d T=%d with %zu outputs, found type %d %d x %d T=%d with %llu)\n",
-                                    c.name, c.n_in, c.n_out, T, got.size(), r.type, r.n_in, r.n_out, r.ncols,
+                                    c.label, c.cols_in, c.rows_out, T, got.size(), r.type, r.n_in, r.n_out, r.ncols,
                                     (unsigned long long) r.n_vals);
                         return 2;
                     }
                     if (r.w_hash != w_hash || r.x_hash != x_hash || r.xq_hash != xq_hash) {
                         std::printf("mmvq_wave_parity: the two arms were given different inputs at %s %d x %d "
                                     "T=%d (weights %s, activations %s, q8_1 %s): the comparison would be "
-                                    "meaningless\n", c.name, c.n_in, c.n_out, T,
+                                    "meaningless\n", c.label, c.cols_in, c.rows_out, T,
                                     r.w_hash == w_hash ? "equal" : "DIFFER",
                                     r.x_hash == x_hash ? "equal" : "DIFFER",
                                     r.xq_hash == xq_hash ? "equal" : "DIFFER");
@@ -470,8 +474,8 @@ int main(int argc, char** argv) {
                     }
                     std::vector<uint32_t> ref(got.size());
                     if (std::fread(ref.data(), sizeof(uint32_t), ref.size(), in) != ref.size()) {
-                        std::printf("mmvq_wave_parity: the reference dump ends inside %s %d x %d T=%d\n", c.name,
-                                    c.n_in, c.n_out, T);
+                        std::printf("mmvq_wave_parity: the reference dump ends inside %s %d x %d T=%d\n", c.label,
+                                    c.cols_in, c.rows_out, T);
                         return 2;
                     }
                     for (std::size_t i = 0; i < ref.size(); ++i) {
@@ -484,11 +488,11 @@ int main(int argc, char** argv) {
 
                 total_compared += d.compared;
                 total_bits += d.bits;
-                total_nonfinite += d.nonfinite;
+                total_nonfinite += d.not_finite;
                 case_bits += d.bits;
 
                 const char* verdict = "dumped";
-                if (in) {
+                if (in != nullptr) {
                     if (expect == "same") verdict = d.bits == 0 ? "ok" : "FAIL (differs)";
                     else if (expect == "screen")
                         verdict = admitted ? (d.bits > 0 ? "control sees it" : "no power at this T")
@@ -497,75 +501,76 @@ int main(int argc, char** argv) {
                     if (expect == "same" && d.bits != 0) { case_ok = false; }
                     if (expect == "screen" && !admitted && d.bits != 0) { case_ok = false; }
                 }
-                if (d.nonfinite != 0) case_ok = false;
-                std::printf("%-8s %6d %6d %4s %4d %10lld %10lld %10lld  %s\n", c.name, c.n_in, c.n_out,
-                            admitted ? "in" : "out", T, d.compared, d.bits, d.nonfinite, verdict);
+                if (d.not_finite != 0) case_ok = false;
+                std::printf("%-8s %6d %6d %4s %4d %10lld %10lld %10lld  %s\n", c.label, c.cols_in, c.rows_out,
+                            admitted ? "in" : "out", T, d.compared, d.bits, d.not_finite, verdict);
                 if (d.bits != 0 && d.first_index >= 0 &&
                     (expect == "same" || (expect == "screen" && !admitted))) {
                     float fr, fg;
                     std::memcpy(&fr, &d.first_ref, 4);
                     std::memcpy(&fg, &d.first_got, 4);
                     std::printf("    first difference: output %d (column %d, row %d): reference 0x%08x (%.9g) vs "
-                                "0x%08x (%.9g)\n", d.first_index, d.first_index / c.n_out,
-                                d.first_index % c.n_out, d.first_ref, (double) fr, d.first_got, (double) fg);
+                                "0x%08x (%.9g)\n", d.first_index, d.first_index / c.rows_out,
+                                d.first_index % c.rows_out, d.first_ref, (double) fr, d.first_got, (double) fg);
                 }
             }
 
-            (void) cudaFree(dw);
-            if (!case_ok) ++failures;
+            static_cast<void>(cudaFree(d_weights));
+            if (!case_ok) failures += 1;
             // The controls are asserted per case, not per column count: a layout difference need not reach every
             // column count, but a case where it reaches none cannot tell the two layouts apart at all.
             if (in && case_bits == 0 && ((expect == "differ") || (expect == "screen" && admitted))) {
                 std::printf("%-8s %6d %6d %4s    *: no output differs at ANY column count, so this comparison "
                             "cannot tell the wavefront layout from the generic one here and mode 3's agreement "
-                            "on it would prove nothing\n", c.name, c.n_in, c.n_out, admitted ? "in" : "out");
-                ++failures;
+                            "on it would prove nothing\n", c.label, c.cols_in, c.rows_out, admitted ? "in" : "out");
+                failures += 1;
             }
         }
     }
 
-    if (out) std::fclose(out);
-    if (in) {
+    if (out != nullptr) std::fclose(out);
+    if (in != nullptr) {
         Record tail{};
         if (std::fread(&tail, sizeof tail, 1, in) == 1) {
             std::printf("mmvq_wave_parity: the reference dump has records this run did not compare\n");
-            ++errors;
+            errors += 1;
         }
         std::fclose(in);
     }
-    (void) cudaStreamDestroy(s);
+    static_cast<void>(cudaStreamDestroy(queue));
 
     std::printf("\n%lld outputs, %lld differ bitwise, %lld non-finite\n", total_compared, total_bits,
                 total_nonfinite);
-    if (total_nonfinite != 0) {
+    if (total_nonfinite > 0) {
         std::printf("mmvq_wave_parity: FAILED. %lld non-finite outputs from finite scales and activations: the "
                     "bit comparison is only meaningful on finite outputs.\n", total_nonfinite);
         return 1;
     }
-    if (errors != 0) {
-        std::printf("mmvq_wave_parity: FAILED. %d case(s) did not run.\n", errors);
+    if (errors > 0) {
+        std::printf("mmvq_wave_parity: FAILED. %d case(queue) did not run.\n", errors);
         return 1;
     }
-    if (failures != 0) {
-        std::printf("mmvq_wave_parity: FAILED. %d case(s) did not meet --expect %s.\n", failures,
+    if (failures > 0) {
+        std::printf("mmvq_wave_parity: FAILED. %d case(queue) did not meet --expect %s.\n", failures,
                     expect.empty() ? "(dump)" : expect.c_str());
         return 1;
     }
-    if (out) {
+    if (out != nullptr) {
         std::printf("mmvq_wave_parity: reference dumped (STRATA_RDNA_MMVQ_WAVE off, the generic exact layout).\n");
         return 0;
     }
-    if (expect == "same")
+    if (expect == "same") {
         std::printf("mmvq_wave_parity: ok. Every output of wave_exact_kernel is bitwise the generic "
                     "exact layout's, over %d formats x %d shapes x %d column counts.\n",
-                    (int) (sizeof FORMATS / sizeof FORMATS[0]), (int) (sizeof SHAPES / sizeof SHAPES[0]), MAX_T);
-    else if (expect == "screen")
+                    (int) (sizeof FORMATS / sizeof FORMATS[0]), (int) (sizeof kShapes / sizeof kShapes[0]), MAX_T);
+    } else if (expect == "screen") {
         std::printf("mmvq_wave_parity: ok. The non-exact wavefront kernel differs from the generic layout on "
                     "every shape the layer's screen admits and on none it rejects, so the screen routes what it "
                     "says it routes and the wave arm really runs where mode 3 claims bit-exactness.\n");
-    else
+    } else {
         std::printf("mmvq_wave_parity: ok. With the screen lifted the non-exact wavefront kernel differs on every "
                     "shape, so the shapes the screen rejects are quiet under mode 2 because of the screen, not "
                     "because the layout makes no difference there.\n");
+    }
     return 0;
 }

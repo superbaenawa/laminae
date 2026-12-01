@@ -27,8 +27,7 @@ as a transient one (upstream 2324 is the same mistake).  A setup that fails ever
 three waits before the fallback start that used to happen at once.
 
 This is a layer file: serve/server.py imports it inside a suppressed ImportError, so deleting it restores the
-upstream behaviour exactly.
-"""
+upstream behaviour exactly."""
 
 # The engine's own lines for this failure.  The setup prints one of SETUP_FAILED, the virtual-memory helper
 # prints VMM_FAILED for the call that returned the sticky error (up to 8 of them), and the session gives up
@@ -51,20 +50,16 @@ def _of_the_failure(line: str) -> bool:
 def elastic_kv_setup_fault(engine_lines) -> bool:
     """True when these are the lines of an elastic K/V setup that lost the race against its own page grants."""
     lines = list(engine_lines)
-    first = next((i for i, x in enumerate(lines) if _of_the_failure(x)), None)
-    if first is None:
-        return False
-    tail = lines[first:]                                             # the start's lines from the failure on
-    if not any(x.startswith(SETUP_FAILED) for x in tail):            # an illegal access with no setup line: not ours
-        return False
-    if any(full in x for x in tail for full in CARD_FULL):
-        return False
-    return all(_of_the_failure(x) for x in tail)                     # it died here, not further on
+    opened_at = next((i for i, x in enumerate(lines) if _of_the_failure(x)), None)
+    tail = lines[opened_at:] if opened_at is not None else []        # the start's lines from the failure on
+    named_by_setup = any(x.startswith(SETUP_FAILED) for x in tail)   # an illegal access alone is not ours
+    card_was_full = any(full in x for x in tail for full in CARD_FULL)
+    # and it died here rather than further on; an empty tail fails named_by_setup above
+    return named_by_setup and not card_was_full and all(_of_the_failure(x) for x in tail)
 
 
 def start_retry_notice(engine_lines) -> str | None:
     """The one line a retry says about this failure, or None when it is not ours to explain."""
-    if not elastic_kv_setup_fault(engine_lines):
-        return None
-    return ("the engine stopped while the elastic K/V was mapping its pools (a page the driver had not finished "
-            "granting), which the next start almost always gets past")
+    notice = ("the engine stopped while the elastic K/V was mapping its pools (a page the driver had not "
+              "finished granting), which the next start almost always gets past")
+    return notice if elastic_kv_setup_fault(engine_lines) else None

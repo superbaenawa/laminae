@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace strata::laminae {
 
@@ -17,8 +18,8 @@ namespace strata::laminae {
 bool wait_fuse_combine();
 
 /// The shapes the kernel takes: 10 ranks, a row that is a multiple of 4 wide, and 16-byte aligned buffers.
-bool combine_cpu_supported(const float* cpu, const float* hit, const float* shared, const float* output,
-                           int64_t n_embd, int64_t k, int n_tok);
+bool combine_cpu_supported(const float* host_rows, const float* gpu_rows, const float* side_rows,
+                           const float* dst, int64_t row_len, int64_t k, int tokens);
 
 /// The combine reading each part in place - the GPU's rows (those listed in dst[0, *count), entry index =
 /// token * 10 + rank) from `hit`, the CPU's from the mapped buffer `cpu` - with no copy_rows_from_mapped and no
@@ -27,8 +28,11 @@ bool combine_cpu_supported(const float* cpu, const float* hit, const float* shar
 /// `wait_flag` non-null (STRATA_WAIT_FUSE): the kernel also waits for *wait_flag >= wait_value before it reads
 /// the mapped rows, replacing the wait_flag_ge launch; a token that routes no CPU row never reads the flag.
 /// `shared_gate` non-null: as native_moe_combine_multi_hits_gated, the row scaled by sigmoid(shared_gate[t]).
-void combine_multi_cpu(const float* cpu, const float* hit, const int32_t* hit_rows, const int32_t* count,
-                       const float* weights, const float* shared, const float* shared_gate, float* output,
-                       int64_t n_embd, int n_tok, void* stream, const uint32_t* wait_flag, uint32_t wait_value);
+/// False with `why` filled when the shapes are not the kernel's or the launch failed, so the hook in the engine's
+/// verify.cpp is one call and carries no handling of this layer's failures.
+bool combine_multi_cpu(const float* host_rows, const float* gpu_rows, const int32_t* gpu_row_ids,
+                       const int32_t* gpu_row_count, const float* rank_weight, const float* side_rows,
+                       const float* side_gate, float* dst, int64_t row_len, int tokens, void* queue,
+                       const uint32_t* host_flag, uint32_t host_target, std::string& why);
 
 }  // namespace strata::laminae

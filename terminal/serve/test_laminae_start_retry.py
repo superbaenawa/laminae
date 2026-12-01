@@ -13,7 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+SERVE_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SERVE_ROOT))
 from serve import server as S  # noqa: E402
 
 STARTED = "[strata] 2026-11-29 01:02:03 engine started: /opt/strata/strata --serve --pack /packs/iq3_s --kv-grow\n"
@@ -51,19 +52,19 @@ CARD_FULL = "strata: the elastic K/V could not map 4 chunks (the driver has no V
 
 def wrote(*lines):
     """A log file holding one start's lines; returns (path, offset) the way a start records them."""
-    f = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8")
-    f.write("[strata] an earlier start\n")
-    offset = f.tell()
-    f.write("".join(lines))
-    f.close()
-    return f.name, offset
+    handle = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8")
+    with handle:
+        handle.write("[strata] an earlier start\n")
+        offset = handle.tell()
+        handle.write("".join(lines))
+    return handle.name, offset
 
 
 def transient(*lines, elapsed=3.0, rc=1):
     path, offset = wrote(*lines)
     try:
         return S.transient_start_failure(path, offset, elapsed, rc)
-    finally:
+    finally:                      # the log is a temporary file this helper owns
         Path(path).unlink()
 
 
@@ -131,5 +132,5 @@ class RetryNotice(unittest.TestCase):
         self.assertIsNone(start_retry_notice(["strata: the pack could not be read"]))
 
 
-if __name__ == "__main__":
+if "__main__" == __name__:
     unittest.main()

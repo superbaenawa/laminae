@@ -1,23 +1,22 @@
-// src/laminae/cuda/wave_mmvq_small.cuh - the layer's own copy of the four 32-element GGUF weight formats (Q4_0,
-// Q5_0, Q8_0, IQ4_NL), the iteration traits its wavefront kernels read them with, and the pieces those traits
-// need.
+// src/laminae/cuda/wave_mmvq_small.cuh - how this layer's wavefront GEMV reads the four 32-element GGUF weight
+// formats (Q4_0, Q5_0, Q8_0, IQ4_NL) and the Q8_1 activation blocks they are dotted against.
 //
-// A COPY, deliberately.  The originals live in the anonymous namespace of the upstream src/kernels/cuda/
-// native_mmvq.cu, where no second translation unit can reach them, and lifting them into a shared header would
-// be an upstream edit of exactly the kind this layer exists to avoid: it would make every rebase a file-sized
-// merge of native_mmvq.cu instead of a hook-sized one.  So the text below is transcribed from that file,
-// CHARACTER FOR CHARACTER inside `load` and `apply` - the whole claim of src/laminae/cuda/wave_mmvq.cu is that
-// its outputs are bitwise the generic layout's, and that claim is only as good as this transcription.  Nothing
-// here may be "tidied": a reassociated product or a folded constant is a different float.
+// WHY THE LAYER CARRIES ITS OWN.  The engine decodes the same formats inside the anonymous namespace of
+// src/kernels/cuda/native_mmvq.cu, where a second translation unit cannot reach it, and hoisting it into a
+// shared header would turn every rebase of that file into a file-sized merge instead of a hook-sized one.  So
+// the decode lives here, written for this layer's needs rather than lifted from there.
 //
-// THE DRIFT THIS CAN HAVE, AND WHAT CATCHES IT.  An upstream change to SmallTraits does not reach this file, so
-// the two definitions can silently diverge at a rebase.  That is what src/laminae/tests/wave_mmvq_parity.cpp
-// is for: it runs the upstream kernels and this layer's kernels on the same bytes and compares their outputs
-// bit for bit, so a divergence here fails mmvq_wave_parity rather than reaching a model.  After any rebase that
-// touches native_mmvq.cu's 32-element formats, diff them against this file and run that test.
+// WHAT MAY NOT MOVE.  src/laminae/cuda/wave_mmvq.cu claims its EXACT arm is bitwise the engine's generic layout,
+// and that claim rests on the FLOAT arithmetic below: the order the STRATA_DP4A accumulations are issued in, and
+// the association of the two scale products in `fold_biased` / `fold_plain`.  Integer decode may be shaped
+// however reads best - AND, OR and shift are exact - but a reassociated float product is a different number.
 //
-// Everything is in `namespace strata::laminae`'s own anonymous namespace: internal linkage, as upstream has it,
-// and no ODR relationship with the upstream definitions at all.
+// WHAT CATCHES DRIFT.  An engine-side change to those formats does not reach this file, so the two decodes can
+// part company silently at a rebase.  src/laminae/tests/wave_mmvq_parity.cpp runs both on the same bytes and
+// compares outputs bit for bit, so a divergence fails mmvq_wave_parity instead of reaching a model.
+//
+// Internal linkage throughout (`namespace strata::laminae`'s own anonymous namespace): no ODR relationship with
+// the engine's definitions at all.
 #pragma once
 
 #include "strata/kernels/dp4a.hpp"
@@ -29,226 +28,261 @@
 #include <cstdint>
 
 #ifndef STRATA_VERIFY_MAX_T
-#error "STRATA_VERIFY_MAX_T comes from the build (CMakeLists.txt); undefined it would read as 0 in #if and go quiet"
+#error "define STRATA_VERIFY_MAX_T from the build - left undefined it reads as 0 inside #if and goes quiet"
+#endif
+
+#if !defined(__HIPCC__)
+#error "this header decodes with AMDGCN permutes; wave_mmvq.cu includes it on the HIP arm only"
 #endif
 
 namespace strata::laminae {
 namespace {
 
-constexpr int Q8K = 32;
-constexpr int WARPS = 4;
-constexpr int WARP = 32;
+// Lanes in a Wave32, warp groups the engine's generic layout splits a row across, and the element count of one
+// activation block.  The first two only appear in kBlocksPerSweep, which is what makes a group's walk line up
+// with the generic kernel's.
+constexpr int kWave = 32;
+constexpr int kGroups = 4;
+constexpr int kActLen = 32;
 
-struct Q81Block {
-    half2 ds;
-    int8_t qs[32];
-};
-struct Q40Block {
-    half d;
-    uint8_t qs[16];
-};
-struct Q50Block {
-    half d;
-    uint8_t qh[4];
-    uint8_t qs[16];
-};
-struct Q80Block {
-    half d;
-    int8_t qs[32];
-};
-struct IQ4NLBlock {
-    half d;
-    uint8_t qs[16];
-};
-static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
-static_assert(sizeof(Q40Block) == 18 && alignof(Q40Block) == 2 && offsetof(Q40Block, qs) == 2);
-static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
-              offsetof(Q50Block, qh) == 2 && offsetof(Q50Block, qs) == 6);
-static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
-static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
+// A lane takes its block four quant bytes at a time, and takes two such groups; a 32-bit group is four bytes.
+constexpr int kPairs = 2;
+constexpr int kQuadBytes = 4;
 
-// Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
-// upstream 6526: on RDNA4 (gfx1200/gfx1201), __builtin_memcpy preserves align-2 semantics while letting AMDGPU lower
-// unaligned 32-bit global loads directly instead of two 16-bit loads + shift + OR. Older targets and CUDA keep
-// the pinned pair of 16-bit loads and little-endian combine.
-__device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
-#if defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    int value;
-    __builtin_memcpy(&value, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
-    return value;
+// Columns one launch may take.  Eight was the 0.2.7 ceiling; wide verify windows raise it (window_limits.hpp).
+// Above this the layer declines and native_mmvq.cu chunks the window itself.
+constexpr int kMaxCols = STRATA_VERIFY_MAX_T < 8 ? 8 : STRATA_VERIFY_MAX_T;
+
+// ---- the blocks, as they sit in the GGUF buffer --------------------------------------------------------------
+//
+// Field names are this layer's; the LAYOUT is the file format's and is pinned by the asserts below.
+
+struct ActBlock {     // Q8_1: a scale and the block's own sum, then 32 signed bytes
+    half2 dsum;
+    int8_t val[32];
+};
+struct WgtQ40 {       // 32 unsigned nibbles around a zero point of 8
+    half scale;
+    uint8_t nib[16];
+};
+struct WgtQ50 {       // the same, with each nibble's fifth bit held apart
+    half scale;
+    uint8_t top[4];
+    uint8_t nib[16];
+};
+struct WgtQ80 {       // 32 signed bytes
+    half scale;
+    int8_t val[32];
+};
+struct WgtIQ4NL {     // 32 nibbles, each an index into a 16-entry nonlinear codebook
+    half scale;
+    uint8_t nib[16];
+};
+
+static_assert(sizeof(ActBlock) == 36 && alignof(ActBlock) == 4, "Q8_1 block layout");
+static_assert(sizeof(WgtQ40) == 18 && alignof(WgtQ40) == 2, "Q4_0 block layout");
+static_assert(sizeof(WgtQ50) == 22 && alignof(WgtQ50) == 2, "Q5_0 block layout");
+static_assert(sizeof(WgtQ80) == 34 && alignof(WgtQ80) == 2, "Q8_0 block layout");
+static_assert(sizeof(WgtIQ4NL) == 18 && alignof(WgtIQ4NL) == 2, "IQ4_NL block layout");
+static_assert(offsetof(WgtQ40, nib) == 2 && offsetof(WgtIQ4NL, nib) == 2, "quants follow the scale");
+static_assert(offsetof(WgtQ50, top) == 2 && offsetof(WgtQ50, nib) == 6, "Q5_0 keeps its fifth bits first");
+static_assert(offsetof(WgtQ80, val) == 2, "quants follow the scale");
+
+// ---- reading four quant bytes at a time ------------------------------------------------------------------
+//
+// A block's quants are only two-byte aligned (Q3_K's 110-byte stride leaves every other block that way), so a
+// 32-bit read has to be spelled out.  RDNA4 lowers an align-2 __builtin_memcpy straight to one unaligned global
+// load; everywhere else it is the pinned pair of 16-bit loads and a little-endian join.
+__device__ __forceinline__ int quad(const void* base, int index) {
+    const auto* pair = static_cast<const uint16_t*>(base) + 2 * index;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    int out;
+    __builtin_memcpy(&out, pair, sizeof out);
+    return out;
 #else
-    const auto* x = static_cast<const uint16_t*>(ptr);
-    int value = x[2 * i32] << 0;
-    value |= x[2 * i32 + 1] << 16;
-    return value;
+    return int(pair[0]) | (int(pair[1]) << 16);
 #endif
 }
 
-// The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup. The
-// explicit alignment satisfies the four 32-bit table loads; values are unchanged.
-__device__ __align__(4) int8_t iq4nl_values[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
-__device__ __forceinline__ int2 iq4_table_lookup(int q4) {
-#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
-    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
-    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
-                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
-#else
-    const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
-    uint32_t tmp[2];
-    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
-#pragma unroll
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
-        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
-        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
-    }
-    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
-#endif
+// The activation bytes a lane's chunk needs, as four-byte groups.
+__device__ __forceinline__ const int* act_quads(const ActBlock* __restrict__ a, int chunk) {
+    return reinterpret_cast<const int*>(a->val) + chunk;
 }
 
-// Columns one launch takes upstream, and so the ceiling this layer declines above: 8, the 0.2.7 limit, or 16
-// where windows are wide (window_limits.hpp).  Above it native_mmvq.cu splits the window into chunks of its own.
-constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8;
+// ---- the IQ4_NL codebook ------------------------------------------------------------------------------------
+//
+// Sixteen levels, aligned so the expansion below can read them as four 32-bit words.
+__device__ __align__(4) int8_t kIq4nlLevels[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1, 13, 25, 38, 53, 69, 89, 113
+};
 
-// The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
-// and `apply` runs the exact same STRATA_DP4A and scale arithmetic per activation column as `small_q8_dot`.
-// TYPE is the stable GGML type id, the one member upstream's traits do not carry; it is what the hook in
-// native_mmvq.cu passes and what wave_mmvq() switches on.
-template<typename Weight, int Qi>
-struct SmallTraits;
-
-template<>
-struct SmallTraits<Q40Block, 4> {
-    using Block = Q40Block;
-    static constexpr int TYPE = 2;   // Q4_0
-    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
-    __device__ static int kqs(int tid) { return 2 * (tid % 2); }
-    struct W { int vi0[2], vi1[2]; float d; };
-    __device__ static W load(const Block* __restrict__ w, int iqs) {
-        W r;
+// Eight packed nibbles to eight levels, as two four-byte groups: the even nibbles and the odd ones.  Each half
+// takes three v_perm_b32 - two to gather the low and high eight levels by the nibble's bottom three bits, one to
+// pick between them on the fourth bit.  Pure byte shuffling, so the result is exact by construction.
+__device__ __forceinline__ int2 iq4nl_expand(int packed) {
+    const uint32_t* levels = reinterpret_cast<const uint32_t*>(kIq4nlLevels);
+    const uint32_t nib[kPairs] = { uint32_t(packed), uint32_t(packed) >> 4 };
+    uint32_t out[kPairs];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int v = load_int_b2(w->qs, iqs + i);
-            r.vi0[i] = (v >> 0) & 0x0f0f0f0f;
-            r.vi1[i] = (v >> 4) & 0x0f0f0f0f;
+    for (int h = 0; h < kPairs; ++h) {
+        const uint32_t pick = nib[h] & 0x07070707u;
+        const uint32_t lower = __builtin_amdgcn_perm(levels[1], levels[0], pick);
+        const uint32_t upper = __builtin_amdgcn_perm(levels[3], levels[2], pick);
+        out[h] = __builtin_amdgcn_perm(upper, lower, 0x03020100u | ((nib[h] & 0x08080808u) >> 1));
+    }
+    return make_int2(int(out[0]), int(out[1]));
+}
+
+// ---- the two accumulation shapes ------------------------------------------------------------------------
+//
+// ORDER IS LOAD-BEARING (see the header note).  A split format issues lo, hi, lo, hi; a byte format issues its
+// two groups in order.  Both match what the engine's generic kernel does for the same block.
+
+__device__ __forceinline__ int dot_split(const int (&lo)[2], const int (&hi)[2], const int* q8) {
+    int sum32 = 0;
+#pragma unroll
+    for (int p = 0; p < kPairs; ++p) {
+        sum32 = STRATA_DP4A(lo[p], q8[p], sum32);
+        sum32 = STRATA_DP4A(hi[p], q8[p + kQuadBytes], sum32);
+    }
+    return sum32;
+}
+
+__device__ __forceinline__ int dot_bytes(const int (&v)[2], const int* q8) {
+    int sum32 = 0;
+#pragma unroll
+    for (int p = 0; p < kPairs; ++p) sum32 = STRATA_DP4A(v[p], q8[p], sum32);
+    return sum32;
+}
+
+// ---- and the two scale tails ----------------------------------------------------------------------------
+//
+// ASSOCIATION IS LOAD-BEARING.  Q4_0 and Q5_0 hold unsigned quants around a zero point, so the block's integer
+// dot carries a bias that the activation block's own sum pays off; Q8_0 and IQ4_NL are symmetric and need only
+// the product of the two block scales.
+
+__device__ __forceinline__ float fold_biased(float wd, int acc, half2 dsum, float zero) {
+    const float2 a = __half22float2(dsum);
+    return wd * (acc * a.x - zero * a.y);
+}
+
+__device__ __forceinline__ float fold_plain(float wd, int acc, half2 dsum) {
+    return wd * __low2float(dsum) * float(acc);
+}
+
+// ---- the codecs -------------------------------------------------------------------------------------------
+//
+// One per format, each a plain struct (no specialisation chain): the kernels take it as a template argument and
+// reach kBlockLen / kLanes / kActPerBlock / kBlocksPerSweep, Regs, fetch and dot.
+//   kBlockLen       weights one block holds
+//   kLanes          lanes that share a block, so each takes 32 / kLanes of it
+//   kActPerBlock    activation blocks one weight block spans (one, at 32 weights each)
+//   kBlocksPerSweep blocks the four warp groups cover between them in one pass - what makes a group's walk line
+//                   up with the generic kernel's, and so what the EXACT arm's bitwise claim needs
+//   kType           the stable GGML type id, which the hook in native_mmvq.cu dispatches on
+
+template <int Lanes>
+__device__ __forceinline__ int chunk_of(int lane) {
+    return 2 * (lane % Lanes);
+}
+
+struct CodecQ40 {
+    using Block = WgtQ40;
+    static constexpr int kType = 2;
+    static constexpr int kBlockLen = 32, kLanes = 2, kActPerBlock = 1;
+    static constexpr int kBlocksPerSweep = kGroups * (kWave / kLanes);
+    struct Regs { int lo[2], hi[2]; float scale; };
+
+    __device__ static Regs fetch(const Block* __restrict__ b, int chunk) {
+        Regs r;
+#pragma unroll
+        for (int p = 0; p < kPairs; ++p) {
+            const int packed = quad(b->nib, chunk + p);
+            r.lo[p] = packed & 0x0f0f0f0f;
+            r.hi[p] = (packed >> 4) & 0x0f0f0f0f;
         }
-        r.d = w->d;
+        r.scale = __half2float(b->scale);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int sumi = 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            sumi = STRATA_DP4A(r.vi0[i], reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
-            sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
-        }
-        const float2 ds = __half22float2(x->ds);
-        return r.d * (sumi * ds.x - 4 * ds.y);
+    __device__ static float dot(const Regs& r, const ActBlock* __restrict__ a, int chunk) {
+        return fold_biased(r.scale, dot_split(r.lo, r.hi, act_quads(a, chunk)), a->dsum, 4.0f);
     }
 };
 
-template<>
-struct SmallTraits<Q50Block, 4> {
-    using Block = Q50Block;
-    static constexpr int TYPE = 6;   // Q5_0
-    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
-    __device__ static int kqs(int tid) { return 2 * (tid % 2); }
-    struct W { int vi0[2], vi1[2]; float d; };
-    __device__ static W load(const Block* __restrict__ w, int iqs) {
-        W r;
-        const int qh = load_int_b2(w->qh, 0);
+struct CodecQ50 {
+    using Block = WgtQ50;
+    static constexpr int kType = 6;
+    static constexpr int kBlockLen = 32, kLanes = 2, kActPerBlock = 1;
+    static constexpr int kBlocksPerSweep = kGroups * (kWave / kLanes);
+    struct Regs { int lo[2], hi[2]; float scale; };
+
+    // The fifth bit of each quant sits in the block's `top` word, one bit per quant: bit q for the low nibble of
+    // byte q, bit 16 + q for the high one.  Both land in bit 4 of their byte.
+    __device__ static Regs fetch(const Block* __restrict__ b, int chunk) {
+        Regs r;
+        const int top = quad(b->top, 0);
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int vl = load_int_b2(w->qs, iqs + i);
-            const int vh = qh >> (4 * (iqs + i));
-            int vi0 = (vl >> 0) & 0x0f0f0f0f;
-            vi0 |= (vh << 4) & 0x00000010;
-            vi0 |= (vh << 11) & 0x00001000;
-            vi0 |= (vh << 18) & 0x00100000;
-            vi0 |= (vh << 25) & 0x10000000;
-            r.vi0[i] = vi0;
-            int vi1 = (vl >> 4) & 0x0f0f0f0f;
-            vi1 |= (vh >> 12) & 0x00000010;
-            vi1 |= (vh >> 5) & 0x00001000;
-            vi1 |= (vh << 2) & 0x00100000;
-            vi1 |= (vh << 9) & 0x10000000;
-            r.vi1[i] = vi1;
+        for (int p = 0; p < kPairs; ++p) {
+            const int packed = quad(b->nib, chunk + p);
+            const int bits = top >> (4 * (chunk + p));
+            int lo = packed & 0x0f0f0f0f;
+            int hi = (packed >> 4) & 0x0f0f0f0f;
+#pragma unroll
+            for (int q = 0; q < kQuadBytes; ++q) {
+                lo |= ((bits >> q) & 1) << (8 * q + 4);
+                hi |= ((bits >> (16 + q)) & 1) << (8 * q + 4);
+            }
+            r.lo[p] = lo;
+            r.hi[p] = hi;
         }
-        r.d = w->d;
+        r.scale = __half2float(b->scale);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int sumi = 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            sumi = STRATA_DP4A(r.vi0[i], reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
-            sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
-        }
-        const float2 ds = __half22float2(x->ds);
-        return r.d * (sumi * ds.x - 8 * ds.y);
+    __device__ static float dot(const Regs& r, const ActBlock* __restrict__ a, int chunk) {
+        return fold_biased(r.scale, dot_split(r.lo, r.hi, act_quads(a, chunk)), a->dsum, 8.0f);
     }
 };
 
-template<>
-struct SmallTraits<Q80Block, 8> {
-    using Block = Q80Block;
-    static constexpr int TYPE = 8;   // Q8_0
-    static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
-    __device__ static int kqs(int tid) { return 2 * (tid % 4); }
-    struct W { int v[2]; float d0; };
-    __device__ static W load(const Block* __restrict__ w, int iqs) {
-        W r;
+struct CodecQ80 {
+    using Block = WgtQ80;
+    static constexpr int kType = 8;
+    static constexpr int kBlockLen = 32, kLanes = 4, kActPerBlock = 1;
+    static constexpr int kBlocksPerSweep = kGroups * (kWave / kLanes);
+    struct Regs { int v[2]; float scale; };
+
+    __device__ static Regs fetch(const Block* __restrict__ b, int chunk) {
+        Regs r;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
-        r.d0 = w->d;
+        for (int p = 0; p < kPairs; ++p) r.v[p] = quad(b->val, chunk + p);
+        r.scale = __half2float(b->scale);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int sumi = 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
-            sumi = STRATA_DP4A(r.v[i], u, sumi);
-        }
-        const float d1 = __low2float(x->ds);
-        return r.d0 * d1 * float(sumi);
+    __device__ static float dot(const Regs& r, const ActBlock* __restrict__ a, int chunk) {
+        return fold_plain(r.scale, dot_bytes(r.v, act_quads(a, chunk)), a->dsum);
     }
 };
 
-template<>
-struct SmallTraits<IQ4NLBlock, 4> {
-    using Block = IQ4NLBlock;
-    static constexpr int TYPE = 20;   // IQ4_NL
-    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
-    __device__ static int kqs(int tid) { return 2 * (tid % 2); }
-    struct W { int2 v[2]; float dw; };
-    __device__ static W load(const Block* __restrict__ w, int iqs) {
-        W r;
+struct CodecIQ4NL {
+    using Block = WgtIQ4NL;
+    static constexpr int kType = 20;
+    static constexpr int kBlockLen = 32, kLanes = 2, kActPerBlock = 1;
+    static constexpr int kBlocksPerSweep = kGroups * (kWave / kLanes);
+    struct Regs { int lo[2], hi[2]; float scale; };
+
+    __device__ static Regs fetch(const Block* __restrict__ b, int chunk) {
+        Regs r;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
-        r.dw = __half2float(w->d);
+        for (int p = 0; p < kPairs; ++p) {
+            const int2 level = iq4nl_expand(quad(b->nib, chunk + p));
+            r.lo[p] = level.x;
+            r.hi[p] = level.y;
+        }
+        r.scale = __half2float(b->scale);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
-        int sumi = 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            sumi = STRATA_DP4A(r.v[i].x, q8[i], sumi);
-            sumi = STRATA_DP4A(r.v[i].y, q8[i + 4], sumi);
-        }
-        const float d = r.dw * __low2float(x->ds);
-        return d * sumi;
+    __device__ static float dot(const Regs& r, const ActBlock* __restrict__ a, int chunk) {
+        return fold_plain(r.scale, dot_split(r.lo, r.hi, act_quads(a, chunk)), a->dsum);
     }
 };
 

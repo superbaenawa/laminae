@@ -21469,12 +21469,16 @@ int main(int argc, char** argv) {
             drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
 #endif
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
-            for (int st = 0; st < split_drive.n; ++st)
 #if STRATA_LAMINAE
-                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
+            // as upstream, with the stage's own share dropped as well where the windows no longer carry the path
+            const bool share_as_asked = split_same || req_pcie_frac != o.pcie_frac;
+            for (int st = 0; st < split_drive.n; ++st) {
+                split_drive.pcie_num[st] = st == 0 || share_as_asked
                                                ? drive.d.pcie_num
                                                : (pcie_path_off ? 0 : pcie_num_of(stages[(size_t) st - 1]->pcie_frac));
+            }
 #else
+            for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
 #endif

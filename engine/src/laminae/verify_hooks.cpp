@@ -24,24 +24,43 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+
+namespace {
+
+// The layer's switches are all read the same two ways, so each gate below states only its own rule.
+int switch_value(const char* name) {
+    const char* set = std::getenv(name);
+    return set != nullptr ? std::atoi(set) : 0;
+}
+bool switch_leads_with(const char* name, char digit) {
+    const char* set = std::getenv(name);
+    return set != nullptr && set[0] == digit;
+}
+
+// What the operator sees when the PCIe share path is left out of the window graphs; the two entry points below
+// print it under their own command name.
+constexpr const char* kPcieOffNotice = "--pcie-frac 0: the verify windows skip the PCIe share path";
+
+}  // namespace
 
 namespace strata::core {
 
 // --pcie-frac 0: the pool plans no PCIe share, so the window graph leaves that path out - no flag-B wait, no
 // staging copy, no empty launch.  The choice is captured INTO the graphs, so changing it has to destroy the ones
 // already captured; they are taken again on the next window of each shape.  A no-op when the value does not
-// change, and a refusal (false, with `err`) while a prelaunched window is pending - pcie_off_ then stays with the
+// change, and a refusal (false, with `err`) while a prelaunched window is pending - pcie_path_dropped_ then stays with the
 // graphs that are still there, which is what lets the caller plan the pool's share from what the windows NOW
 // carry rather than from what it asked for.  A graph that still skips the path must never be given a share whose
 // rows it would not compute: that is a silently wrong `hit_out`, the failure this whole path exists to avoid.
 bool Verifier::set_pcie_off(bool off, std::string& err) {
-    if (off == pcie_off_) return true;
-    int dropped = 0;   // the captured graphs hold the shape this is changing
-    if (!drop_window_graphs(dropped, err)) return false;
-    pcie_off_ = off;
+    if (off == pcie_path_dropped_) return true;
+    int retired = 0;   // the captured graphs hold the shape this is changing
+    if (!drop_window_graphs(retired, err)) return false;
+    pcie_path_dropped_ = off;
     return true;
 }
 
@@ -54,21 +73,24 @@ bool Verifier::set_pcie_off(bool off, std::string& err) {
 //
 // save_bm_ / dcommit_bm_ are left alone on purpose: capture_deferred builds them outside record_window, so they
 // carry no window shape, and batch_commit_rows needs the entry its batch_launch_rows captured.
+namespace {
+// Destroy every graph exec a map holds, count what went, and leave the map empty.
+template <typename Graphs>
+void retire_graph_execs(Graphs& graphs, int& dropped) {
+    for (auto& entry : graphs) {
+        if (entry.second == nullptr) continue;
+        static_cast<void>(cudaGraphExecDestroy(entry.second));
+        dropped += 1;
+    }
+    graphs.clear();
+}
+}  // namespace
+
 void Verifier::lam_drop_batch_graphs(int& dropped) {
-    for (auto& kv : exec_bm_)
-        if (kv.second != nullptr) {
-            (void) cudaGraphExecDestroy(kv.second);
-            ++dropped;
-        }
-    exec_bm_.clear();
-    bm_used_.clear();
-    for (auto& kv : commit_bm_)
-        if (kv.second != nullptr) {
-            (void) cudaGraphExecDestroy(kv.second);
-            ++dropped;
-        }
-    commit_bm_.clear();
-    (void) cudaGetLastError();
+    retire_graph_execs(exec_bm_, dropped);
+    bm_used_ = {};   // the LRU stamps of the layouts just retired
+    retire_graph_execs(commit_bm_, dropped);
+    static_cast<void>(cudaGetLastError());
 }
 
 // pl_launch's hook.  set_pcie_off dropped the graphs captured with the other shape, and capture_all runs at
@@ -76,14 +98,15 @@ void Verifier::lam_drop_batch_graphs(int& dropped) {
 // about to launch (capture takes exec_[sel_long_][T] when ar_off_ is false, and the pipelined windows always run
 // that variant).
 bool Verifier::lam_recapture_window(int sl, int T, std::string& err) {
-    const bool ar_was = ar_off_;
-    const int sel_was = sel_long_;
-    ar_off_ = false;
-    sel_long_ = sl;
-    const bool ok = capture(T, err);
-    ar_off_ = ar_was;
-    sel_long_ = sel_was;
-    if (!ok) return false;
+    const bool restore_ar = ar_off_;
+    const int restore_sel = sel_long_;
+    ar_off_ = false, sel_long_ = sl;   // the variant pl_launch is about to run
+    const bool captured = capture(T, err);
+    ar_off_ = restore_ar;
+    sel_long_ = restore_sel;
+    if (!captured) {
+        return false;
+    }
     if (exec_[sl][T] == nullptr) {
         err = "verify: pipelined window not prepared (capture)";
         return false;
@@ -102,10 +125,7 @@ bool Verifier::lam_recapture_window(int sl, int T, std::string& err) {
 // the weights, which this arm does not publish.
 int Verifier::lam_route_publish_mode(bool dec_batch, int n, bool has_router, int n_expert, int k, bool dev_hits,
                                      float route_prior, float resident_margin, bool doorbell_store) const {
-    static const int mode = [] {
-        const char* v = std::getenv("STRATA_ROUTE_PUBLISH");
-        return v == nullptr ? 0 : std::atoi(v);
-    }();
+    static const int mode = switch_value("STRATA_ROUTE_PUBLISH");
     if (mode <= 0) return 0;
 #if defined(STRATA_USE_HIP)
     if (doorbell_store) return 0;
@@ -125,13 +145,20 @@ int Verifier::lam_route_publish_mode(bool dec_batch, int n, bool has_router, int
 // Where it applies.  sg_gated_ (STRATA_LFUSE) is excluded by the caller - that path is off here and the gated
 // combine keeps its own kernel.
 bool Verifier::lam_combine_cpu_applies(bool dec_batch, int n, int k, bool dev_hits, int64_t n_embd) const {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_COMBINE_CPU");
-        return v != nullptr && v[0] == '1';
-    }();
+    static const bool on = switch_leads_with("STRATA_COMBINE_CPU", '1');
     return on && !ar_on() && !device_plan_ && !dev_hits && !remote_opt_ && !prof_on_ && k == 10 &&
            strata::kernels::native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 && m_bal_ == nullptr &&
            strata::kernels::cpu::expert_layout().native && (n_embd & 3) == 0;
+}
+
+// The experts hook's whole question, so the upstream file's branch is one call: the switch and the shapes above,
+// the gated path the caller excludes, and the buffers the kernel will take.
+bool Verifier::lam_cpu_rows_in_combine(bool dec_batch, int n, int k, bool dev_hits, int64_t n_embd, bool gated,
+                                       const float* mapped, const float* hit_out, const float* shared,
+                                       const float* out) const {
+    if (gated) return false;   // STRATA_LFUSE keeps its own gated combine
+    if (!lam_combine_cpu_applies(dec_batch, n, k, dev_hits, n_embd)) return false;
+    return strata::laminae::combine_cpu_supported(mapped, hit_out, shared, out, n_embd, k, n);
 }
 
 }  // namespace strata::core
@@ -159,14 +186,18 @@ namespace {
 // true where a kernel can acquire at system scope on its own, so a host handshake may be folded into it
 bool shader_system_acquire() {
 #if defined(STRATA_USE_HIP)
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
+    enum Answer : signed char { kUnasked = 0, kNo = 1, kYes = 2 };
+    constexpr int kDeviceSlots = 64;
+    static signed char answered[kDeviceSlots];   // asked once per device, not once per window
+    int which = -1;
+    if (cudaGetDevice(&which) != cudaSuccess) return false;
+    if (which < 0 || which >= kDeviceSlots) return false;
+    if (answered[which] == kUnasked) {
+        cudaDeviceProp props;
+        const bool known = cudaGetDeviceProperties(&props, which) == cudaSuccess;
+        answered[which] = (known && strata::kernels::gfx_arch_is_gfx12(props.gcnArchName)) ? kYes : kNo;
     }
-    return per_dev[dev] == 2;
+    return answered[which] == kYes;
 #else
     return true;   // CUDA: membar.sys reaches L2
 #endif
@@ -174,48 +205,46 @@ bool shader_system_acquire() {
 }  // namespace
 
 bool wait_fuse_combine() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_WAIT_FUSE");
-        return v != nullptr ? std::atoi(v) : 0;
-    }();
-    if (env <= 0) return false;
-    if (env >= 2) return true;   // forced: for A/B only, the acquire may be too weak (see above)
+    static const int level = switch_value("STRATA_WAIT_FUSE");
+    if (level <= 0) return false;
+    if (level >= 2) return true;   // forced: for A/B only, the acquire may be too weak (see above)
     return shader_system_acquire();
 }
 
+// strata::dispatch::notef formats at most three values into a buffer of this size; the router line below needs a
+// fourth, so the layer's notes format here and hand strata::dispatch::note a finished line.
+namespace {
+template <typename... Values>
+void note_formatted(const char* shape, Values... values) {
+    constexpr std::size_t kNoteBytes = 200;
+    char line[kNoteBytes];
+    std::snprintf(line, sizeof line, shape, values...);
+    strata::dispatch::note(line);
+}
+}  // namespace
+
 void note_router_layer(bool batched, bool sg_ready, bool route_prior, int publish) {
-    char buf[200];   // strata::dispatch::notef's own buffer and argument count; this line needs a fourth value
-    std::snprintf(buf, sizeof buf,
-                  "router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, "
-                  "route_prior=%ld, doorbell in the router launch=%ld (2 = per token)",
-                  (long) batched, (long) sg_ready, (long) route_prior, (long) publish);
-    strata::dispatch::note(buf);
+    note_formatted("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, "
+                   "route_prior=%ld, doorbell in the router launch=%ld (2 = per token)",
+                   (long) batched, (long) sg_ready, (long) route_prior, (long) publish);
 }
 
 void note_experts_rows(int via, bool hits_in_combine) {
-    char buf[200];
-    std::snprintf(buf, sizeof buf,
-                  "experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy, 2 = read by the "
-                  "combine, 3 = and its wait), hits in combine=%ld",
-                  (long) via, (long) hits_in_combine);
-    strata::dispatch::note(buf);
+    note_formatted("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy, 2 = read by the "
+                   "combine, 3 = and its wait), hits in combine=%ld",
+                   (long) via, (long) hits_in_combine);
 }
 
 void note_combine_kind(int kind) {
-    char buf[200];
-    std::snprintf(buf, sizeof buf,
-                  "combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 multi+cpu rows)",
-                  (long) kind);
-    strata::dispatch::note(buf);
+    note_formatted("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, "
+                   "4 multi+cpu rows)",
+                   (long) kind);
 }
 
 namespace {
 // STRATA_PCIE_OFF=0 keeps the path in the graphs (A/B measurement)
 bool pcie_off_blocked() {
-    static const bool blocked = [] {
-        const char* po = std::getenv("STRATA_PCIE_OFF");
-        return po != nullptr && po[0] == '0';
-    }();
+    static const bool blocked = switch_leads_with("STRATA_PCIE_OFF", '0');
     return blocked;
 }
 // off when the share rounds to no rows (pcie_num_of's rule): a share under 1/512 plans none either
@@ -231,31 +260,33 @@ bool pcie_off_apply(double frac, bool frac_auto, bool has_peer, strata::core::Ve
     // request asks, sparing a drop and recapture of every window graph each time a request's share crosses 0 for
     // nothing.  (It reads false at start-up: set_no_pcie_share runs after the first call.)
     const bool off = !pcie_off_blocked() && (ver.device_hits_active() || share_is_none(frac, frac_auto, has_peer));
-    std::string perr;
-    bool ok = ver.set_pcie_off(off, perr);
+    std::string why{};
+    bool applied = ver.set_pcie_off(off, why);
     bool any_off = ver.pcie_off();
     for (int i = 0;; ++i) {
-        strata::core::Verifier* v = more(i);
-        if (v == nullptr) break;
-        ok = v->set_pcie_off(off, perr) && ok;
-        any_off = any_off || v->pcie_off();
+        strata::core::Verifier* also = more(i);
+        if (also == nullptr) break;
+        applied = also->set_pcie_off(off, why) && applied;
+        any_off = any_off || also->pcie_off();
     }
-    if (!ok)   // a window was prelaunched: the graphs keep the shape they have and the next call tries again
+    if (!applied) {   // a window was prelaunched: the graphs keep their shape and the next call tries again
         std::fprintf(stderr, "strata serve: the PCIe share path could not be changed in the verify windows "
-                             "(%s); no PCIe share is planned while they carry the other shape\n", perr.c_str());
-    if (announce && any_off)
-        std::fprintf(stderr, "strata serve: --pcie-frac 0: the verify windows skip the PCIe share path\n");
+                             "(%s); no PCIe share is planned while they carry the other shape\n", why.c_str());
+    }
+    if (announce && any_off) {
+        std::fprintf(stderr, "strata serve: %s\n", kPcieOffNotice);
+    }
     return any_off;
 }
 
 bool pcie_off_once(strata::core::Verifier& ver, double frac, bool frac_auto, bool one_card, bool has_peer) {
     const bool off = !pcie_off_blocked() && one_card && share_is_none(frac, frac_auto, has_peer);
-    std::string perr;
-    if (!ver.set_pcie_off(off, perr)) {
-        std::fprintf(stderr, "strata generate: --pcie-frac 0: %s\n", perr.c_str());
+    std::string why{};
+    if (!ver.set_pcie_off(off, why)) {
+        std::fprintf(stderr, "strata generate: --pcie-frac 0: %s\n", why.c_str());
         return false;
     }
-    if (off) std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
+    if (off) std::fprintf(stderr, "strata generate: %s\n", kPcieOffNotice);
     return true;
 }
 
