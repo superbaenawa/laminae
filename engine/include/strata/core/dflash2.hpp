@@ -150,6 +150,16 @@ public:
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
 
+#if STRATA_LAMINAE
+    /// laminae/df2_pack.hpp - STRATA_DF2_PACK2, a second pack of the same drafter written over the first.  The pack sits in one device
+    /// allocation every captured graph has baked the address of, so the swap is this write and nothing else; `bytes` is what the layer
+    /// read out of the pack FILE's index, and its disagreeing with the index this drafter loaded is the check that the two are the same
+    /// pack.  The write also starts the ring over: every K/V slot in it, and every row of the host log it would be rebuilt from, came
+    /// through the pack being replaced.  Defined in src/laminae/df2_pack.cpp.
+    bool laminae_pack_read(void* host, uint64_t bytes, std::string& err);
+    bool laminae_pack_write(const void* host, uint64_t bytes, std::string& err);
+
+#endif
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }

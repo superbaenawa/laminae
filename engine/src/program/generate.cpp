@@ -114,6 +114,9 @@
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/draft_cap.hpp"
+#if STRATA_LAMINAE
+#include "strata/laminae/df2_pack.hpp"
+#endif
 #endif
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kva.hpp"
@@ -8350,6 +8353,9 @@ int main(int argc, char** argv) {
                 batch_mtp = false;
             }
         }
+#if STRATA_LAMINAE
+        strata::laminae::df2_pack_arm(df2, use_df2, !slot_df2.empty(), o.draft_model);
+#endif
 #endif
         if (batch_mtp && !batch_df2_wanted) {
             // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
@@ -20191,6 +20197,9 @@ int main(int argc, char** argv) {
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
+#if STRATA_LAMINAE
+                strata::laminae::df2_pack_pick(df2, req_df2, req_temperature <= 0.0f, reread_to > 0 ? 0 : (long long) resume);
+#endif
                 df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",

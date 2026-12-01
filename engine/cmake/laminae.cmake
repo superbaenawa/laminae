@@ -58,7 +58,7 @@ if(STRATA_LAMINAE)
     # map_fence.cpp joins strata_engine because src/core/vmm.cpp, which carries its hook, belongs to that
     # target (cmake/strata_gpu_engine.cmake).  It compiles to an empty translation unit off HIP/Linux.
     target_sources(strata_engine PRIVATE src/laminae/verify_hooks.cpp src/laminae/df2_fork.cpp
-                   src/laminae/map_fence.cpp)
+                   src/laminae/df2_pack.cpp src/laminae/map_fence.cpp)
   endif()
 endif()
 endmacro()
