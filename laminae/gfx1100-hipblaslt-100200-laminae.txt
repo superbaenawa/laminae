@@ -1,7 +1,7 @@
 # solution IDs are scoped to this hipBLASLt version and device architecture
 STRATA_HIPBLASLT_TUNING_V1 gfx1100 100200
 bf16 1 2560 1 4096 541
-bf16 4 10240 4 8192 542
+bf16 4 10240 4 8192 539
 bf16 48 2560 96 4096 541
 bf16 48 2560 96 8192 542
 bf16 128 2560 128 4096 542
