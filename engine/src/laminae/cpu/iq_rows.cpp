@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace strata::laminae {
@@ -464,14 +465,23 @@ LAM_OUTLINE bool pk_build() {
     return true;
 }
 
+/// A switch of this file: unset or 0 is off, any other number on.  Read where it is first asked for, not by a
+/// start-up initializer - this file is compiled for AVX-512 and nothing in it may run before main().
+STRATA_AVX512_SAFE_INIT
+bool switch_set(const char* name) {
+    const char* const raw = std::getenv(name);
+    return raw != nullptr && std::atoi(raw) != 0;
+}
+
 /// Order matters: the environment switch first, then the CPU (cpu_avx512_ok covers F/BW/VL/VNNI/VBMI, the OS
-/// having enabled the zmm state and the ISA cap) and only then the tables, which need AVX-512 to build.
-const bool pk_on = [] {
-    const char* set = std::getenv("STRATA_IQ_REGGRID");
-    if (set == nullptr || std::atoi(set) == 0) return false;
-    if (!kernels::cpu::cpu_avx512_ok() || !pk_isa_ok()) return false;
-    return pk_build();
-}();
+/// having enabled the zmm state and the ISA cap) and only then the tables, which need AVX-512 to build.  The tables
+/// are built at the first call (an expert row's dispatch), once per process.
+STRATA_AVX512_SAFE_INIT
+bool pk_on() {
+    static const bool tables_ready =
+        switch_set("STRATA_IQ_REGGRID") && kernels::cpu::cpu_avx512_ok() && pk_isa_ok() && pk_build();
+    return tables_ready;
+}
 
 #define PK_W(k) _mm512_permutex2var_epi16(_mm512_load_si512(tab + 2 * (k)), want, _mm512_load_si512(tab + 2 * (k) + 1))
 /// 32 word indices into a 512-entry word table: four vpermt2w pairs and a blend tree on index bits 6, 7 and 8
@@ -510,6 +520,29 @@ LAM_INLINE __m512i pk_byte512(__m512i want, __mmask64 s7, __mmask64 s8, const ui
     return _mm512_mask_blend_epi8(s8, q0, q1);
 }
 #undef PK_B
+
+// The STRATA_PK_PERM lookups: the same answers without the blend tree.  A table pair overwrites only the
+// bytes its upper index bits point at (vpermi2b under a merge mask, the index register as the destination), so
+// the register turns from indices into answers one pair at a time and no table is copied to be permuted into.
+#define PK_M(k, mine) \
+    _mm512_mask2_permutex2var_epi8(_mm512_load_si512(tab + 2 * (k)), got, (mine), _mm512_load_si512(tab + 2 * (k) + 1))
+LAM_INLINE __m512i pk_byte256_merge(__m512i want, __mmask64 s7, const uint8_t* from) {
+    const __m512i* tab = (const __m512i*) from;
+    __m512i got = want;
+    got = PK_M(0, _knot_mask64(s7));
+    got = PK_M(1, s7);
+    return got;
+}
+LAM_INLINE __m512i pk_byte512_merge(__m512i want, __mmask64 s7, __mmask64 s8, const uint8_t* from) {
+    const __m512i* tab = (const __m512i*) from;
+    __m512i got = want;
+    got = PK_M(0, _knot_mask64(_kor_mask64(s7, s8)));
+    got = PK_M(1, _kandn_mask64(s8, s7));
+    got = PK_M(2, _kandn_mask64(s7, s8));
+    got = PK_M(3, _kand_mask64(s7, s8));
+    return got;
+}
+#undef PK_M
 
 /// Shuffle controls the compiler folds into the binary (constexpr), never filled at start-up - see the note at
 /// the top of the file about what runs before dispatch.
@@ -596,18 +629,43 @@ LAM_INLINE __m256i odd_nibbles(__m128i bytes) {
     return _mm256_or_si256(_mm256_add_epi16(wide, wide), _mm256_set1_epi16(1));
 }
 
+/// odd_nibbles left as 16 bytes (a scale is at most 31): byte i's low nibble at byte 2i, its high one at 2i + 1
+LAM_INLINE __m128i odd_nibble_bytes(__m128i bytes) {
+    const __m128i keep = _mm_set1_epi8(0x0f);
+    const __m128i both = _mm_unpacklo_epi8(_mm_and_si128(bytes, keep), _mm_and_si128(_mm_srli_epi16(bytes, 4), keep));
+    return _mm_or_si128(_mm_add_epi8(both, both), _mm_set1_epi8(1));
+}
+
+/// pk_scale_half done inside each 128-bit lane: vpshufb controls that give word lanes 0-15 of chunk j scale 2j and
+/// lanes 16-31 scale 2j + 1, zero-extended.  `bytes` reads the scales as bytes 0..7, `words` as the low bytes of
+/// words 0..7.
+struct PkHalfPick {
+    uint8_t bytes[4][64];
+    uint8_t words[4][64];
+    constexpr PkHalfPick() : bytes{}, words{} {
+        for (int chunk = 0; chunk < 4; ++chunk)
+            for (int at = 0; at < 64; ++at) {
+                const int scale = 2 * chunk + at / 32;
+                bytes[chunk][at] = (uint8_t) (at % 2 ? 0x80 : scale);
+                words[chunk][at] = (uint8_t) (at % 2 ? 0x80 : 2 * scale);
+            }
+    }
+};
+alignas(64) constexpr PkHalfPick pk_half_pick;
+
 /// per-format block geometry and decode; `post` is the constant the format's dot multiplies in at the very end
 template <int FMT> struct PkFmt;
 
 template <> struct PkFmt<21> {   // IQ3_S: d | qs[64] | qh[8] | signs[32] | scales[4]
     static constexpr int stride = 110;
     static constexpr float post = 1.0f;
+    template <bool MERGE = false>
     static LAM_INLINE void unpack(const uint8_t* blk, __m512i* grid, __mmask64* sign, __m512i* sc) {
         const __m512i want = _mm512_loadu_si512((const void*) (blk + 2));
         const __mmask64 s7 = _mm512_movepi8_mask(want);
         const __mmask64 s8 = _cvtu64_mask64(ld<uint64_t>(blk + 66));
-        const __m512i lo = pk_byte512(want, s7, s8, pk3s_lo);
-        const __m512i hi = pk_byte512(want, s7, s8, pk3s_hi);
+        const __m512i lo = MERGE ? pk_byte512_merge(want, s7, s8, pk3s_lo) : pk_byte512(want, s7, s8, pk3s_lo);
+        const __m512i hi = MERGE ? pk_byte512_merge(want, s7, s8, pk3s_hi) : pk_byte512(want, s7, s8, pk3s_hi);
         grid[0] = pk_nibbles(lo, hi, 0);
         grid[1] = pk_nibbles(lo, hi, 1);
         grid[2] = pk_nibbles(lo, hi, 2);
@@ -616,6 +674,12 @@ template <> struct PkFmt<21> {   // IQ3_S: d | qs[64] | qh[8] | signs[32] | scal
         sign[1] = _cvtu64_mask64(ld<uint64_t>(blk + 82));
         sign[2] = _cvtu64_mask64(ld<uint64_t>(blk + 90));
         sign[3] = _cvtu64_mask64(ld<uint64_t>(blk + 98));
+        if constexpr (MERGE) {
+            const __m512i all = _mm512_broadcast_i32x4(
+                odd_nibble_bytes(_mm_cvtsi32_si128((int) ld<uint32_t>(blk + 106))));
+            for (int j = 0; j < 4; ++j) sc[j] = _mm512_shuffle_epi8(all, _mm512_load_si512(pk_half_pick.bytes[j]));
+            return;
+        }
         const __m512i all = _mm512_broadcast_i64x4(
             odd_nibbles(_mm_cvtsi32_si128((int) ld<uint32_t>(blk + 106))));
         sc[0] = _mm512_permutexvar_epi16(_mm512_load_si512(pk_scale_half[0]), all);
@@ -628,11 +692,12 @@ template <> struct PkFmt<21> {   // IQ3_S: d | qs[64] | qh[8] | signs[32] | scal
 template <> struct PkFmt<18> {   // IQ3_XXS: d | qs[64] grid bytes | 8 x u32 (four 7-bit sign ids + a 4-bit scale)
     static constexpr int stride = 98;
     static constexpr float post = 0.25f;
+    template <bool MERGE = false>
     static LAM_INLINE void unpack(const uint8_t* blk, __m512i* grid, __mmask64* sign, __m512i* sc) {
         const __m512i want = _mm512_loadu_si512((const void*) (blk + 2));
         const __mmask64 s7 = _mm512_movepi8_mask(want);
-        const __m512i lo = pk_byte256(want, s7, pk3x_lo);
-        const __m512i hi = pk_byte256(want, s7, pk3x_hi);
+        const __m512i lo = MERGE ? pk_byte256_merge(want, s7, pk3x_lo) : pk_byte256(want, s7, pk3x_lo);
+        const __m512i hi = MERGE ? pk_byte256_merge(want, s7, pk3x_hi) : pk_byte256(want, s7, pk3x_hi);
         const __m512i vals = _mm512_load_si512(pk3x_val);
         grid[0] = _mm512_shuffle_epi8(vals, pk_nibbles(lo, hi, 0));
         grid[1] = _mm512_shuffle_epi8(vals, pk_nibbles(lo, hi, 1));
@@ -653,6 +718,10 @@ template <> struct PkFmt<18> {   // IQ3_XXS: d | qs[64] grid bytes | 8 x u32 (fo
         const __m128i odd = _mm256_cvtepi32_epi16(
             _mm256_or_si256(_mm256_add_epi32(top, top), _mm256_set1_epi32(1)));
         const __m512i all = _mm512_broadcast_i32x4(odd);
+        if constexpr (MERGE) {
+            for (int j = 0; j < 4; ++j) sc[j] = _mm512_shuffle_epi8(all, _mm512_load_si512(pk_half_pick.words[j]));
+            return;
+        }
         sc[0] = _mm512_permutexvar_epi16(_mm512_load_si512(pk_scale_half[0]), all);
         sc[1] = _mm512_permutexvar_epi16(_mm512_load_si512(pk_scale_half[1]), all);
         sc[2] = _mm512_permutexvar_epi16(_mm512_load_si512(pk_scale_half[2]), all);
@@ -690,6 +759,18 @@ template <> struct PkFmt<22> {   // IQ2_S: d | qs[64] = 32 grid bytes + 32 sign 
         sc[3] = _mm512_permutexvar_epi16(_mm512_load_si512(pk_scale_quarter[3]), all);
     }
 };
+
+/// STRATA_PK_PERM's IQ3_XXS and IQ3_S: a format code with this bit set decodes through the merge-masked
+/// lookups and the in-lane scale shuffle.  The block bytes, the integer lanes and every float step are the plain
+/// format's, so pk_row / pk_row_1t over either code give the same bits.
+constexpr int pk_merge = 0x100;
+template <int FMT> struct PkMerged : PkFmt<FMT> {
+    static LAM_INLINE void unpack(const uint8_t* blk, __m512i* grid, __mmask64* sign, __m512i* sc) {
+        PkFmt<FMT>::template unpack<true>(blk, grid, sign, sc);
+    }
+};
+template <> struct PkFmt<18 | pk_merge> : PkMerged<18> {};
+template <> struct PkFmt<21 | pk_merge> : PkMerged<21> {};
 
 /// one block decoded once and dotted against NTOK tokens: four vpdpwssd a token, folded in pairs.  Integers, so
 /// the pairing is free.
@@ -786,12 +867,12 @@ void pk_gu_batch(int nt, const uint8_t* blob, size_t row_stride, size_t up_at, i
 }  // namespace
 
 bool iq512_fast_on() noexcept {
-    return pk_on;
+    return pk_on();
 }
 
 bool iq512_fast_gu_rows_1t(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
                            const void* act, float* out, int beg, int end) {
-    if (!pk_on || (type != 18 && type != 21 && type != 22)) return false;
+    if (!pk_on() || (type != 18 && type != 21 && type != 22)) return false;
     const auto* y = static_cast<const block_q8_K*>(act);
     const int nblk = n_embd / QK_K;
     for (int r = beg; r < end; ++r) {
@@ -1020,12 +1101,116 @@ inline void s2_pair_dot(const uint8_t* grow, const uint8_t* urow, int nblk, cons
         S2_SWEEP(S2_SLICE(lo0, hi0, sl0))
         S2_SUM(i, lo0, hi0)
     }
-#undef S2_INDEX
-#undef S2_SLICE
-#undef S2_SWEEP
 #undef S2_SUM
     gate = 0.125f * hsum_ps8(acc_g);
     up = 0.125f * hsum_ps8(acc_u);
+}
+
+/// STRATA_IQ2S_PLANES: a gate/up row pair for NTOK tokens, decoded by the code-plane lookup above and summed
+/// the way pk_row<22, NTOK> sums it - sixteen float lanes a token, fma(d_w * post * d_y, lanes, acc) block after
+/// block, _mm512_reduce_add_ps at the end.  The sixteen int32 lanes are pk_block's: chunk j's weights, its scale
+/// word lanes and its sign qword land where pk_block puts them, and integer sums are free to be chained here where
+/// pk_block folds them in pairs.
+template <int NTOK>
+inline void s2_pair_rows(const uint8_t* grow, const uint8_t* urow, int nblk, const block_q8_K* const* y,
+                         float* gsum, float* usum) {
+    const S2Codes& codes = s2_codes();
+    alignas(64) static const uint8_t value_b[16] = {0x08, 0x19, 0x2b, 0, 0, 0, 0, 0,
+                                                    0,    0,    0,    0, 0, 0, 0, 0};
+    const __m512i mask2 = _mm512_set1_epi8(3);
+    const __m512i values = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) value_b));
+    const __m512i mask6 = _mm512_set1_epi8(6), mask1 = _mm512_set1_epi8(1);
+    const auto* xg = (const block_iq2_s*) grow;
+    const auto* xu = (const block_iq2_s*) urow;
+    __m512 fg[NTOK], fu[NTOK];
+    for (int t = 0; t < NTOK; ++t) fg[t] = fu[t] = _mm512_setzero_ps();
+// one superblock of the pair against every token; pk_row prefetches each row's block at the same distance
+#define S2_TOKENS(i_, lo_, hi_)                                                                                \
+    {                                                                                                          \
+        const int at = (i_);                                                                                   \
+        pf_block((const uint8_t*) (xg + at));                                                                  \
+        pf_block((const uint8_t*) (xu + at));                                                                  \
+        const __m512i eg = _mm512_unpacklo_epi8(lo_, hi_);                                                      \
+        const __m512i eu = _mm512_unpackhi_epi8(lo_, hi_);                                                      \
+        const __m512i sbg = s2_scale_bytes(xg[at]);                                                             \
+        const __m512i sbu = s2_scale_bytes(xu[at]);                                                             \
+        __m512i ig[NTOK], iu[NTOK];                                                                             \
+        for (int t = 0; t < NTOK; ++t) ig[t] = iu[t] = _mm512_setzero_si512();                                  \
+        for (int j = 0; j < 4; ++j) {                                                                           \
+            const __m512i cp = _mm512_load_si512(s2_ctl.code_shift[j]);                                         \
+            const __m512i sp = _mm512_load_si512(s2_ctl.scale_pick[j]);                                         \
+            const __m512i wg =                                                                                  \
+                _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_multishift_epi64_epi8(cp, eg), mask2));      \
+            const __m512i wu =                                                                                  \
+                _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_multishift_epi64_epi8(cp, eu), mask2));      \
+            const __m512i kg = _mm512_shuffle_epi8(sbg, sp);                                                    \
+            const __m512i ku = _mm512_shuffle_epi8(sbu, sp);                                                    \
+            const __mmask64 ng = _cvtu64_mask64(ld<uint64_t>(xg[at].qs + QK_K / 8 + 8 * j));                     \
+            const __mmask64 nu = _cvtu64_mask64(ld<uint64_t>(xu[at].qs + QK_K / 8 + 8 * j));                     \
+            for (int t = 0; t < NTOK; ++t) {                                                                    \
+                const __m512i q = _mm512_loadu_si512((const void*) (y[t][at].qs + 64 * j));                     \
+                const __m512i zero = _mm512_setzero_si512();                                                    \
+                ig[t] = _mm512_dpwssd_epi32(ig[t], _mm512_maddubs_epi16(wg, _mm512_mask_sub_epi8(q, ng, zero, q)), kg); \
+                iu[t] = _mm512_dpwssd_epi32(iu[t], _mm512_maddubs_epi16(wu, _mm512_mask_sub_epi8(q, nu, zero, q)), ku); \
+            }                                                                                                   \
+        }                                                                                                       \
+        const float wdg = fp16(xg[at].d) * PkFmt<22>::post;                                                     \
+        const float wdu = fp16(xu[at].d) * PkFmt<22>::post;                                                     \
+        for (int t = 0; t < NTOK; ++t) {                                                                        \
+            fg[t] = _mm512_fmadd_ps(_mm512_set1_ps(wdg * y[t][at].d), _mm512_cvtepi32_ps(ig[t]), fg[t]);        \
+            fu[t] = _mm512_fmadd_ps(_mm512_set1_ps(wdu * y[t][at].d), _mm512_cvtepi32_ps(iu[t]), fu[t]);        \
+        }                                                                                                       \
+    }
+    int i = 0;
+    for (; i + 2 <= nblk; i += 2) {
+        __m512i v0, sl0, v1, sl1;
+        S2_INDEX(i, v0, sl0)
+        S2_INDEX(i + 1, v1, sl1)
+        __m512i lo0 = v0, hi0 = v0, lo1 = v1, hi1 = v1;
+        S2_SWEEP(S2_SLICE(lo0, hi0, sl0) S2_SLICE(lo1, hi1, sl1))
+        S2_TOKENS(i, lo0, hi0)
+        S2_TOKENS(i + 1, lo1, hi1)
+    }
+    if (i < nblk) {
+        __m512i v0, sl0;
+        S2_INDEX(i, v0, sl0)
+        __m512i lo0 = v0, hi0 = v0;
+        S2_SWEEP(S2_SLICE(lo0, hi0, sl0))
+        S2_TOKENS(i, lo0, hi0)
+    }
+#undef S2_TOKENS
+    for (int t = 0; t < NTOK; ++t) {
+        gsum[t] = _mm512_reduce_add_ps(fg[t]);
+        usum[t] = _mm512_reduce_add_ps(fu[t]);
+    }
+}
+#undef S2_INDEX
+#undef S2_SLICE
+#undef S2_SWEEP
+
+/// pk_gu_batch<22>'s rows through s2_pair_rows, four tokens at a time like it
+LAM_OUTLINE void s2_gu_rows(int nt, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
+                            const void* const* act, float* const* out, int beg, int end) {
+    const int nblk = n_embd / QK_K;
+    const auto rows = [&](auto ntok, int first) {
+        constexpr int NTOK = decltype(ntok)::value;
+        const block_q8_K* y[NTOK];
+        for (int t = 0; t < NTOK; ++t) y[t] = (const block_q8_K*) act[first + t];
+        float gate[NTOK], up[NTOK];
+        for (int r = beg; r < end; ++r) {
+            const uint8_t* at = blob + (size_t) r * row_stride;
+            s2_pair_rows<NTOK>(at, at + up_at, nblk, y, gate, up);
+            for (int t = 0; t < NTOK; ++t) out[first + t][r] = swiglu(gate[t], up[t]);
+        }
+    };
+    for (int first = 0; first < nt; first += 4) {
+        switch (nt - first) {
+            case 1: rows(std::integral_constant<int, 1>{}, first); break;
+            case 2: rows(std::integral_constant<int, 2>{}, first); break;
+            case 3: rows(std::integral_constant<int, 3>{}, first); break;
+            default: rows(std::integral_constant<int, 4>{}, first); break;
+        }
+    }
 }
 
 }  // namespace
@@ -1374,10 +1559,75 @@ bool iq4nl512_down_rows(const uint8_t* w, size_t stride, int n_ff, const void* c
     return true;
 }
 
+namespace {
+
+// ======================= decode variants behind their own switches (opt-in) =======================
+//
+// Both sit inside the STRATA_IQ_REGGRID rows and change how a block is decoded, never what it sums to: the
+// integer lanes come out the same and the float steps are untouched, so a switch moves time and nothing else.
+// Unset or 0, the entry points below take exactly the rows they took before the switches existed - the variants
+// are separate instances, and the default ones are not touched.
+//
+//   STRATA_IQ2S_PLANES=1   IQ2_S rows for two or more tokens through the one-token kernel's code planes
+//                                  (s2_gu_rows) instead of the 32-register word grid.
+//   STRATA_PK_PERM=1       IQ3_XXS and IQ3_S rows, one token and several: merge-masked table lookups
+//                                  instead of a blend tree, and scales spread by vpshufb inside each lane instead
+//                                  of vpermw across the register.
+
+STRATA_AVX512_SAFE_INIT
+bool iq2s_planes_on() {
+    static const bool wanted = switch_set("STRATA_IQ2S_PLANES");
+    return wanted;
+}
+STRATA_AVX512_SAFE_INIT
+bool pk_merge_on() {
+    static const bool wanted = switch_set("STRATA_PK_PERM");
+    return wanted;
+}
+
+/// iq512_fast_gu_rows_1t for IQ3_XXS / IQ3_S under STRATA_PK_PERM; false for any other type
+LAM_OUTLINE bool pk_merge_gu_rows_1t(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
+                                     const void* act, float* out, int beg, int end) {
+    const auto* y = static_cast<const block_q8_K*>(act);
+    const int nblk = n_embd / QK_K;
+    const auto rows = [&](auto fmt) {
+        constexpr int FMT = decltype(fmt)::value | pk_merge;
+        for (int r = beg; r < end; ++r) {
+            const uint8_t* at = blob + (size_t) r * row_stride;
+            const float gate = pk_row_1t<FMT>(at, nblk, y);
+            out[r] = swiglu(gate, pk_row_1t<FMT>(at + up_at, nblk, y));
+        }
+    };
+    if (type == 18) rows(std::integral_constant<int, 18>{});
+    else if (type == 21) rows(std::integral_constant<int, 21>{});
+    else return false;
+    return true;
+}
+
+/// the several-token rows a switch above claims; false leaves the type to the default switch in iq_rows_gu_rows
+LAM_OUTLINE bool switched_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
+                                  const void* const* act, int nt, float* const* out, int beg, int end) {
+    if (type == 22 && iq2s_planes_on() && iq2s_1t_supported()) {
+        s2_gu_rows(nt, blob, row_stride, up_at, n_embd, act, out, beg, end);
+        return true;
+    }
+    if (!pk_merge_on()) return false;
+    if (type == 18) pk_gu_batch<18 | pk_merge>(nt, blob, row_stride, up_at, n_embd, act, out, beg, end);
+    else if (type == 21) pk_gu_batch<21 | pk_merge>(nt, blob, row_stride, up_at, n_embd, act, out, beg, end);
+    else return false;
+    return true;
+}
+
+}  // namespace
+
 // ======================= the three hook entry points =======================
 //
 // Each one carries the whole decision of the upstream branch it stands in front of, so the hook left in the
-// upstream file is a single call and an `if (...) return;`.
+// upstream file is a single call and an `if (...) return;`.  The two gate/up entries first offer the rows to the
+// switched decode variants above and otherwise run their default bodies, which are kept as separate functions
+// so that the code they compile to is the code the entries compiled to before the switches.
+
+namespace {
 
 /// native_gu_rows_impl's lone-token i-quant branches, in the order they sat there - that order is the priority.
 ///
@@ -1387,9 +1637,9 @@ bool iq4nl512_down_rows(const uint8_t* w, size_t stride, int n_ff, const void* c
 /// call.  The values cannot come out different: `avx512` is itself a function-local `static const` in the
 /// caller's translation unit and every *_1t_supported() caches its probe.  The cost is one guard load a call,
 /// not a row.
-bool iq_rows_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, size_t up_at, size_t tail_off,
-                        int n_embd, const void* act, float* out, int beg, int end, int nt, int mt_min,
-                        bool avx512, bool arith_default) {
+LAM_OUTLINE bool default_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, size_t up_at, size_t tail_off,
+                                    int n_embd, const void* act, float* out, int beg, int end, int nt, int mt_min,
+                                    bool avx512, bool arith_default) {
     if (!arith_default || nt != 1 || nt >= mt_min) return false;
     // STRATA_IQ_REGGRID=1 (opt-in) takes a lone token of IQ3_XXS / IQ3_S through the register-resident grid in
     // ggml-cpu's order - the same bits as the kernels below.  IQ2_S is excluded on purpose: its code-plane
@@ -1437,8 +1687,8 @@ bool iq_rows_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, siz
 /// times the default kernel on its throughput line instead of this one.  No check is lost: that binary's
 /// accuracy comparison runs iq512_rows, and its bit-for-bit width-invariance check runs native_gu_rows, which
 /// still arrives here.
-bool iq_rows_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
-                     const void* const* act, int nt, float* const* out, int beg, int end) {
+LAM_OUTLINE bool default_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
+                                 const void* const* act, int nt, float* const* out, int beg, int end) {
     if (!iq512_fast_on()) return false;
     switch (type) {
         case 18: pk_gu_batch<18>(nt, blob, row_stride, up_at, n_embd, act, out, beg, end); return true;
@@ -1447,6 +1697,27 @@ bool iq_rows_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up
         default: break;
     }
     return false;
+}
+
+}  // namespace
+
+bool iq_rows_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, size_t up_at, size_t tail_off,
+                        int n_embd, const void* act, float* out, int beg, int end, int nt, int mt_min,
+                        bool avx512, bool arith_default) {
+    // ahead of default_gu_rows_1t's first branch, under the same conditions
+    if (pk_merge_on() && arith_default && nt == 1 && nt < mt_min && tail_off == 0 && avx512 && iq512_fast_on() &&
+        pk_merge_gu_rows_1t(gu_type, blob, row_stride, up_at, n_embd, act, out, beg, end))
+        return true;
+    return default_gu_rows_1t(gu_type, blob, row_stride, up_at, tail_off, n_embd, act, out, beg, end, nt, mt_min,
+                              avx512, arith_default);
+}
+
+bool iq_rows_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
+                     const void* const* act, int nt, float* const* out, int beg, int end) {
+    if ((iq2s_planes_on() || pk_merge_on()) && iq512_fast_on() &&
+        switched_gu_rows(type, blob, row_stride, up_at, n_embd, act, nt, out, beg, end))
+        return true;
+    return default_gu_rows(type, blob, row_stride, up_at, n_embd, act, nt, out, beg, end);
 }
 
 /// native_down_rows_impl's AVX-512 IQ4_NL down rows, the same bits as the two paths they stand in front of:
