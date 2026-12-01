@@ -1,28 +1,34 @@
 # Copyright (C) 2026 BaeNAWA
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Laminae engine argv (after --serve), as launched by control 0.1.66 (unchanged under control 0.1.69, checked 2026-11-27) serve/server.py with preset "UP 256K" + user_args --draft-conf 0.5 --draft-model <san-digital pack> --adapt-swaps 192 --adapt-decay 0.92;
-# plus --kv-resident 0 (in place of 32768) --kv-grow --adapt-async 1 in args (ticket 50, see README).
-# --draft-model must go through user_args: control rewrites it otherwise (see README, Drafter).
-# Paths are this machine's (RX 7900 XTX box). Captured 2026-11-25 from the ticket 16 P2 run (pp/p2_P2_1.ps).
---pack <data>/packs/iq3_s
---native <models>/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
---ple-gguf <models>/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf
---expert-profile <control>/data/expert-profile.bin
---expert-cache auto
+# Laminae engine argv after --serve, release default (incoai drafter), as control 0.1.69 launched it in the
+# release benchmark ("Laminae + incoai").  Control builds this from the preset "UP 256K" plus the config's:
+#   user_args: --draft-conf 0.5 --conversation-cache-mib 2048 --expert-cache 7000 --adapt-swaps 192 --adapt-decay 0.92
+#   args:      --kv-resident 0 (in place of the preset's 32768) --kv-grow --adapt-async 1
+# $DATA = Strata's data directory (packs, drafter, tuning files), $MODELS = where the GGUF model lives,
+# $CONTROL = the installed control component.  For the san-digital drafter put its pack in user_args as
+# --draft-model (see README, Drafter); control rewrites a --draft-model in the preset argv.
+# Machine-specific: --expert-cache (MiB, capped by free VRAM) and --conversation-cache-mib (see README).
+--pack $DATA/packs/iq3_s
+--native $MODELS/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+--ple-gguf $MODELS/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+--expert-profile $CONTROL/data/expert-profile.bin
 --prefill auto
 --max-context 262144
 --kv int8
 --kv-resident 0
---kv-grow
 --pcie-frac 0
 --ple-io direct
 --adapt-every 1
+--kv-grow
 --adapt-async 1
---draft dflash2
---draft-model <data>/dflash2-sandigital/sd.q4_0-selq4.pack
---draft-fallback none
---mtp-draft-vocab <data>/mtp/rt/draft_vocab.bin
---spec 6
---draft-conf 0.5
+--conversation-cache-mib 2048
+--expert-cache 7000
 --adapt-swaps 192
 --adapt-decay 0.92
+--draft dflash2
+--draft-model $DATA/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack
+--draft-fallback none
+--mtp-draft-vocab $DATA/mtp/rt/draft_vocab.bin
+--spec 6
+--draft-conf 0.5
+--conversation-cache-min-tokens 1024
