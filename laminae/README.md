@@ -5,11 +5,13 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 - Base: `Niko1221/Strata` `b28ca95e3` (Release 0.2.22, engines 0.1.69). Rebased from `2e87c08db` (0.2.20, 0.1.66) on 2026-11-27; the 0.1.66 branch is tag `laminae-0.1.66`.
 - Source citations (`file:line`) point at the upstream file at the base commit; with `STRATA_LAMINAE=OFF` that is the file the engine builds, and the hooks shift the line numbers only in the ON tree.
 - Branch: `laminae` (one commit per patch, then this config)
-- Baseline it is measured against: C5 (production, `strata-bq1pipe-m10-iq2e`)
+- Production: Laminae since 2026-11-27 (user service `laminae.service`; exe built from this branch, named `strata-laminae-<commit>`). C5 (`superbaenawa/Strata-rdna3` line, `strata-bq1pipe-m10-iq2e`) is retired and kept only as a rollback.
+- Bit reference for adoption: the A2 production config, m3 specfixed 512 run `r60n_1` (see Rules).
+- Tickets: "ticket N" below refers to our internal tracker (not public).
 
 ## Patches (in order)
 
-| # | Commit subject | Source (Gitea BaeNAWA/strata) | Switch | Layer file |
+| # | Commit subject | Source (internal ticket/file) | Switch | Layer file |
 |---|---|---|---|---|
 | 1 | Port the dynamic PCIe-off expert path to 0.1.66 | `9/02` | `--pcie-frac 0` path | `src/laminae/verify_hooks.cpp` |
 | 2 | ~~Fix a HIP include in rdna_mmvq.cu for local builds~~ (dropped at the 0.1.69 rebase: upstream `0435d6950` has the same fix) | `9/03` | build | - |
@@ -28,6 +30,16 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 
 Each patch moved into that file in a commit of its own, titled "Move … into the Laminae layer"; the layer
 itself is described below.
+
+Later commits on the layer as a whole or its rules (no new switch; config-only commits are described under Configuration):
+
+| Commit | Ticket | What |
+|---|---|---|
+| `0de9a62f1` | ticket 60 | Adoption gate: max KL 0.01, greedy 512 compared on the answer, speed gain needs a CI and a cost column (Rules below) |
+| `3d6ae1e3d` | ticket 65 | hipBLASLt table retuned in full by our own tuner (Configuration below) |
+| `069ff2089`, `85ea080bf` | ticket 66 | `copy_scan.py`: the check that no layer line is transcribed from upstream, C5 or a PR |
+| `b193126ce`, `5ebed1b93` | ticket 64 | Layer files rewritten in their own form (bit-identical; `copy_scan.py` clean) |
+| `3185f2bc0` | ticket 67 | `iq_fast` -> `iq_rows`, `STRATA_IQ_FAST` -> `STRATA_IQ_REGGRID` (names only; the old switch name is no longer read) |
 
 ## Layer (`STRATA_LAMINAE`, default ON)
 
