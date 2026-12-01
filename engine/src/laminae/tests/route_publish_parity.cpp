@@ -6,15 +6,16 @@
 //
 // WHAT IT COMPARES.  Not "a reference": two named entry points, on the same logits, in one process.
 //   reference arm:  strata::kernels::native_router_top10_multi  -> route_multi   (src/kernels/cuda/native_router.cu)
-//   arm under test: strata::laminae::route_top10_publish_res    -> route_publish_res
+//   arm under test: strata::laminae::route_top10_publish_res    -> route_publish_res, then route_publish_res_dpp
 // The second one routes the window AND publishes the CPU experts' rows in a single launch.  Its routing half is
 // written in the layer's own terms, so the thing that can drift is exactly what is compared here: the ten ids and
 // the ten weights of every token, as BITS (the weights are compared as int32 bit patterns, so a -0.0f or a NaN
 // payload that differs is a failure rather than a quiet equality).
 //
-// WHY ONE PROCESS IS ENOUGH, unlike mmvq_wave_parity.  Neither entry point reads an environment switch: the fuse
-// is selected by the CALLER in src/core/verify.cpp, so both kernels can be launched back to back here and the
-// test needs no dump file and no fixture.
+// WHY ONE PROCESS IS ENOUGH, unlike mmvq_wave_parity.  The fuse is selected by the CALLER in src/core/verify.cpp,
+// and the one switch inside the fused entry point (STRATA_ROUTE_DPP, which of its two kernels a launch
+// takes) is pinned here by its `build` argument, so every case runs against both kernels in turn and the test needs
+// no dump file and no fixture.
 //
 // WHAT ELSE IT CHECKS.  The fused kernel's other half has no second implementation to compare against, so it is
 // checked against its contract instead: ids_out carries the same ten ids it just published, the doorbell counter
@@ -135,7 +136,8 @@ struct Trial {
     int embd_len;         // n_embd of the activations the fused kernel publishes
 };
 
-bool run_case(const Trial& item, const Buffers& dev, int max_row, cudaStream_t queue, unsigned seed) {
+bool run_case(const Trial& item, const Buffers& dev, int max_row, cudaStream_t queue, unsigned seed,
+              strata::laminae::RouteBuild build) {
     std::vector<float> logits(size_t(item.n_tok) * kRowExperts);
     for (int t = 0; t < item.n_tok; ++t) fill_row(logits.data() + size_t(t) * kRowExperts, item.shape, seed + unsigned(t));
 
@@ -165,7 +167,7 @@ bool run_case(const Trial& item, const Buffers& dev, int max_row, cudaStream_t q
     strata::kernels::native_router_top10_multi(dev.row_logits, dev.ids_ref, dev.weights_ref, item.n_tok, queue);
     strata::laminae::route_top10_publish_res(dev.row_logits, dev.ids_fused, dev.weights_fused, item.n_tok, dev.x,
                                              dev.resident, kRowExperts, item.embd_len, dev.x_out, dev.ids_out, dev.seq,
-                                             item.per_token, queue);
+                                             item.per_token, queue, build);
     check_cuda(cudaStreamSynchronize(queue), "run both arms");
 
     std::vector<int32_t> ids_ref(size_t(item.n_tok) * kTopK), ids_fused(ids_ref.size()), ids_out(ids_ref.size());
@@ -296,16 +298,25 @@ int main(int argc, char* argv[]) {
     cudaStream_t queue = nullptr;
     check_cuda(cudaStreamCreate(&queue), "create queue");
 
-    unsigned seed = 0x9e3779b9u;
-    for (const Trial& item : cases) {
-        try { run_case(item, dev, max_row, queue, seed); }
-        catch (const std::exception& problem) {
-            std::fprintf(stderr, "FAIL %s n_tok=%d threw: %s\n", name_of(item.shape), item.n_tok, problem.what());
-            failed_cases += 1;
+    // The shuffle kernel (the switch-off arm) and the DPP one (STRATA_ROUTE_DPP=1), on the same cases.
+    using strata::laminae::RouteBuild;
+    const struct { RouteBuild build; const char* name; } arms[] = { { RouteBuild::kShuffle, "shuffle" },
+                                                                    { RouteBuild::kDpp, "dpp" } };
+    int failed_total = 0;
+    for (const auto& arm : arms) {
+        std::fprintf(stderr, "kernel: %s\n", arm.name);
+        failed_cases = 0;
+        unsigned seed = 0x9e3779b9u;
+        for (const Trial& item : cases) {
+            try { run_case(item, dev, max_row, queue, seed, arm.build); }
+            catch (const std::exception& problem) {
+                std::fprintf(stderr, "FAIL %s n_tok=%d threw: %s\n", name_of(item.shape), item.n_tok, problem.what());
+                failed_cases += 1;
+            }
+            seed += 0x85ebca6bu;
         }
-        seed += 0x85ebca6bu;
+        std::printf("route publish parity (%s): %zu cases, %d failed\n", arm.name, cases.size(), failed_cases);
+        failed_total += failed_cases;
     }
-
-    std::printf("route publish parity: %zu cases, %d failed\n", cases.size(), failed_cases);
-    return failed_cases > 0 ? 1 : 0;
+    return failed_total > 0 ? 1 : 0;
 }

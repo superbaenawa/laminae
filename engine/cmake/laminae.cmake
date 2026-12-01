@@ -107,8 +107,9 @@ if(STRATA_LAMINAE AND STRATA_BUILD_TESTS)
   endif()
 
   # STRATA_ROUTE_PUBLISH (src/laminae/cuda/route_publish.cu): the ten ids and ten weights its fused launch
-  # publishes, against the engine's own batched router, in ONE process - neither entry point reads an
-  # environment switch, so no dump file and no fixture are needed here (the file header says why).  The same
+  # publishes, against the engine's own batched router, in ONE process - the test names each of the two
+  # publish kernels by argument (STRATA_ROUTE_DPP is not read), so no dump file and no fixture are needed here
+  # (the file header says why).  The same
   # run checks the half that has no second implementation against its contract: ids_out, the doorbell, and
   # which activation rows reach x_out.
   if(TARGET strata_kernels)
@@ -120,6 +121,20 @@ if(STRATA_LAMINAE AND STRATA_BUILD_TESTS)
     target_link_libraries(route_publish_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME route_publish_parity COMMAND route_publish_parity)
     set_tests_properties(route_publish_parity PROPERTIES TIMEOUT 900)
+  endif()
+
+  # STRATA_COMBINE_WAVE (src/laminae/cuda/combine_cpu.cu): the cpu-row combine's two kernels, fused_combine and
+  # fused_combine_wave, on the same inputs in ONE process - the test names each by argument (STRATA_COMBINE_WAVE is
+  # not read), compares their outputs bit for bit, and checks both against a host computation in the kernels' order.
+  if(TARGET strata_kernels)
+    if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA)
+      set_source_files_properties(src/laminae/tests/combine_cpu_parity.cpp PROPERTIES LANGUAGE HIP)
+    endif()
+    add_executable(combine_cpu_parity src/laminae/tests/combine_cpu_parity.cpp)
+    target_include_directories(combine_cpu_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(combine_cpu_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME combine_cpu_parity COMMAND combine_cpu_parity)
+    set_tests_properties(combine_cpu_parity PROPERTIES TIMEOUT 900)
   endif()
 endif()
 endmacro()

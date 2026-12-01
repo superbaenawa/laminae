@@ -30,9 +30,15 @@ bool combine_cpu_supported(const float* host_rows, const float* gpu_rows, const 
 /// `shared_gate` non-null: as native_moe_combine_multi_hits_gated, the row scaled by sigmoid(shared_gate[t]).
 /// False with `why` filled when the shapes are not the kernel's or the launch failed, so the hook in the engine's
 /// verify.cpp is one call and carries no handling of this layer's failures.
+///
+/// `build` picks the kernel: kSwitch (the engine's call) reads STRATA_COMBINE_WAVE once a process - nonzero for
+/// fused_combine_wave, unset or 0 for fused_combine - and the other two pin a kernel, which is how the parity test
+/// runs both in one process.  Both write the same bits.
+enum class CombineBuild { kSwitch, kPlain, kWave };
 bool combine_multi_cpu(const float* host_rows, const float* gpu_rows, const int32_t* gpu_row_ids,
                        const int32_t* gpu_row_count, const float* rank_weight, const float* side_rows,
                        const float* side_gate, float* dst, int64_t row_len, int tokens, void* queue,
-                       const uint32_t* host_flag, uint32_t host_target, std::string& why);
+                       const uint32_t* host_flag, uint32_t host_target, std::string& why,
+                       CombineBuild build = CombineBuild::kSwitch);
 
 }  // namespace strata::laminae
