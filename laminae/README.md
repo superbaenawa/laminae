@@ -84,6 +84,11 @@ Code defaults that are on without any env (not visible in `/proc/<pid>/environ`)
 - A speed gain is adopted only when its paired-ratio CI95 excludes 1.0 and its cost column is filled in (VRAM slots or bytes, maintenance surface). The ratio is stated with its metric (tok/s, window GPU wait, prefill tok/s); there is no flat ratio floor. Bit-identical switches with no measured loss stay on without a significant gain (other models and quant types may need them).
 - Lossy shortcuts (routing approximations such as `STRATA_ROUTE_TAIL_SKIP`, skipped experts, lower-precision substitutes) are not adopted however large the speedup; every speed number in this directory is taken at full quality.
 - Ports from C5 are optimized rewrites, never structure copies; leftovers close to C5 are rewrite targets.
+- Nothing in the layer is transcribed from upstream, C5 or a third-party pull request either (ticket 64). Where bits must match a donor, keep its order of arithmetic and write the text anew. `laminae/copy_scan.py` checks it and is part of every adoption record ("copy scan 0"):
+
+      python3 laminae/copy_scan.py --source c5=<C5 tree> --source pr6085=<PR 6085 head>
+
+  It takes every line the layer adds over the base (new files and hooks), drops comments, bare structural lines and lines under 20 characters, and counts per file the lines found verbatim in the base commit and, beyond the base, in each `--source` (a directory or a git revision); any hit exits 1, `--show <file>` prints them. Sources this machine checks: C5 = `superbaenawa/Strata-rdna3` tree as deployed (`<C5 tree>`, `b707985e4` + its uncommitted prod patch), `pr6085` = `Niko1221/Strata` PR 6085 head `ff583f0bd` (MozgiDev). Add a source whenever code arrives from a new place. Tuner output (`gfx1100-hipblaslt-100200-laminae.txt`, all rows measured here, ticket 65) is data and is not scanned.
 - Keep edits to existing files minimal (hooks); put our code in separate files, behind `STRATA_LAMINAE` (see
   the Layer section above).
 - Every engine bump: diff the gfx11 default table and dispatch order, profile-check changed switches.
