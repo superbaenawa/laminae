@@ -13,8 +13,8 @@ Tuned Strata layer for RX 7900 XTX (gfx1100). Private working tree; not for upst
 |---|---|---|---|---|
 | 1 | Port the dynamic PCIe-off expert path to 0.1.66 | `9/02` | `--pcie-frac 0` path | `src/laminae/verify_hooks.cpp` |
 | 2 | ~~Fix a HIP include in rdna_mmvq.cu for local builds~~ (dropped at the 0.1.69 rebase: upstream `0435d6950` has the same fix) | `9/03` | build | - |
-| 3 | Port the one-token CPU expert kernels to the 0.1.66 engine | `13/10` | `STRATA_IQ_FAST=1` | `src/laminae/cpu/iq_fast.cpp` |
-| 4 | IQ2_S one-token CPU kernel: named-register rewrite (E) | `15/10` | (under IQ_FAST) | `src/laminae/cpu/iq_fast.cpp` |
+| 3 | Port the one-token CPU expert kernels to the 0.1.66 engine | `13/10` | `STRATA_IQ_REGGRID=1` | `src/laminae/cpu/iq_rows.cpp` |
+| 4 | IQ2_S one-token CPU kernel: named-register rewrite (E) | `15/10` | (under IQ_REGGRID) | `src/laminae/cpu/iq_rows.cpp` |
 | 5 | Fold the CPU experts' doorbell into the batched router launch | `16/10` | `STRATA_ROUTE_PUBLISH=2` | `src/laminae/cuda/route_publish.cu` |
 | 6 | Let the combine read the CPU rows in place | `16/11` | `STRATA_COMBINE_CPU=1`, `STRATA_WAIT_FUSE=1` | `src/laminae/cuda/combine_cpu.cu` |
 | 7 | Add an RDNA wavefront-per-row MMVQ layer for the 32-element formats | `21/04` | `STRATA_RDNA_MMVQ_WAVE=3` | `src/laminae/cuda/wave_mmvq.cu` |
@@ -49,7 +49,7 @@ and need no stubs for the layer's entry points.
 
 ## Configuration
 
-- `laminae.env`: the engine environment Laminae runs with (U4 set + `IQ_FAST` + R5 switches + `STRATA_Q6_PACKED=0` + `STRATA_RDNA_MMVQ_WAVE=3` + hipBLASLt table below).
+- `laminae.env`: the engine environment Laminae runs with (U4 set + `IQ_REGGRID` + R5 switches + `STRATA_Q6_PACKED=0` + `STRATA_RDNA_MMVQ_WAVE=3` + hipBLASLt table below).
 - `engine-args.txt`: engine argv (preset "UP 256K" + `--draft-conf 0.5` + `--draft-model` san-digital pack + `--adapt-swaps 192 --adapt-decay 0.92` + `--kv-resident 0 --kv-grow --adapt-async 1`).
 - Control config: `"idle_unload_s": 600` (unload the model after 10 min without requests; with patch 9 the card then runtime-suspends).
 - hipBLASLt table: `gfx1100-hipblaslt-100200-laminae.txt` (this directory), copied to the path in `STRATA_HIPBLASLT_TUNING` (this machine: `<data>/hipblaslt/`). Every row is our own `tune_hipblaslt` output (ticket 65, 2026-12-01: all 32 shapes retuned on this card; none copied from the bundled table). The shape set is the bundled `build-hip/tuning/gfx1100-hipblaslt-100200.txt` (26 shapes) plus bf16 N10240 K2560 at T 1024..32768, a prefill GEMM the bundled table lacks (it fell back to hipBLAS at every T; nearest-T lookup covers T<1024 and >32768). Against the earlier table only bf16 N4 K10240 T8192 picked another solution (539 for 542, 0.2124 vs 0.2201 ms); this model never resolves that shape (VERBOSE 1K..64K), and m3 specfixed 512 is 36/36 identical, KL 0. ticket 17: 16K-32K prefill +1.3-1.5%, TTFT 14K -1.1%, decode neutral; KL 0.000414, top-1 36/36, not bit-identical to the bundled table. V1 solution IDs are tied to hipBLASLt 100200: on an engine/hipBLASLt bump re-check shapes with `STRATA_HIPBLASLT_VERBOSE=1` and retune (`tune_hipblaslt`). Without a table prefill GEMMs differ and window hashes diverge from window 0.

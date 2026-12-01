@@ -27,17 +27,17 @@ endmacro()
 # the targets and the GPU section's variables are.
 macro(strata_laminae_attach)
 if(STRATA_LAMINAE)
-  # the one-token CPU expert kernels and the opt-in STRATA_IQ_FAST rows (src/laminae/cpu/iq_fast.cpp).  Part of
+  # the one-token CPU expert kernels and the opt-in STRATA_IQ_REGGRID rows (src/laminae/cpu/iq_rows.cpp).  Part of
   # strata_kernels_cpu: the hooks that call them sit in that target's native_expert.cpp, and the third_party/ggml
   # include they need is already PRIVATE on it (strata_cpu_native_experts).
   if(TARGET strata_kernels_cpu AND STRATA_CPU_X86 AND STRATA_NATIVE_EXPERTS)
-    target_sources(strata_kernels_cpu PRIVATE src/laminae/cpu/iq_fast.cpp)
+    target_sources(strata_kernels_cpu PRIVATE src/laminae/cpu/iq_rows.cpp)
     if(MSVC)
-      set_source_files_properties(src/laminae/cpu/iq_fast.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      set_source_files_properties(src/laminae/cpu/iq_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     else()
-      # the flags of src/kernels/cpu/iq_avx512.cpp plus -mavx512bitalg: the IQ3_XXS sign parity of the IQ_FAST rows
+      # the flags of src/kernels/cpu/iq_avx512.cpp plus -mavx512bitalg: the IQ3_XXS sign parity of the IQ_REGGRID rows
       # uses vpopcntb.  Only this file needs it, so the upstream unit keeps upstream's flags.
-      set_source_files_properties(src/laminae/cpu/iq_fast.cpp PROPERTIES COMPILE_OPTIONS
+      set_source_files_properties(src/laminae/cpu/iq_rows.cpp PROPERTIES COMPILE_OPTIONS
                                   "-mavx512bitalg;-mavx512vpopcntdq;-mavx512vbmi;-mavx512vnni;-mavx512dq;-mavx512vl;-mavx512bw;-mavx512f;-mf16c;-mfma;-mbmi2")
     endif()
   endif()

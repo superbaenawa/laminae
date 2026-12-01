@@ -16,7 +16,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #if STRATA_LAMINAE
-#include "strata/laminae/iq_fast.hpp"   // the layer's one-token i-quant rows (cmake/laminae.cmake)
+#include "strata/laminae/iq_rows.hpp"   // the layer's one-token i-quant rows (cmake/laminae.cmake)
 #endif
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
@@ -602,9 +602,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
 #if STRATA_LAMINAE
-    // the layer's lone-token i-quant rows (IQ_FAST, IQ3_S, IQ2_S, IQ3_XXS), in that order: src/laminae/cpu/iq_fast.cpp.
+    // the layer's lone-token i-quant rows (IQ_REGGRID, IQ3_S, IQ2_S, IQ3_XXS) in order: src/laminae/cpu/iq_rows.cpp.
     // Each is bit for bit what it replaces, and none is taken unless Arithmetic is Default.
-    if (laminae::iq_fast_gu_rows_1t(f.gu_type, blob, f.gu_row, f.up_off, f.tail_off, (int) f.n_embd, act[0], ff[0],
+    if (laminae::iq_rows_gu_rows_1t(f.gu_type, blob, f.gu_row, f.up_off, f.tail_off, (int) f.n_embd, act[0], ff[0],
                                     r0, r1, nt, native_gu_mt_min(f.gu_type), avx512,
                                     Arithmetic == NativeArithmetic::Default))
         return;
@@ -706,9 +706,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         } else {
             if (avx512 && iq512_supported(f.gu_type)) {
 #if STRATA_LAMINAE
-                // the layer's STRATA_IQ_FAST rows first (src/laminae/cpu/iq_fast.cpp), the same bits; false for
+                // the layer's STRATA_IQ_REGGRID rows first (src/laminae/cpu/iq_rows.cpp), the same bits; false for
                 // every type it does not take and whenever the switch is off
-                if (!laminae::iq_fast_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1))
+                if (!laminae::iq_rows_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1))
 #endif
                 iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
@@ -842,8 +842,8 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
 #if STRATA_LAMINAE
-    // the layer's AVX-512 IQ4_NL down rows: src/laminae/cpu/iq_fast.cpp, the same bits as the two paths below
-    if (laminae::iq_fast_down_rows(f.d_type, blob + f.down_off, f.d_row, f.tail_off, (int) f.n_ff, hq, nt,
+    // the layer's AVX-512 IQ4_NL down rows: src/laminae/cpu/iq_rows.cpp, the same bits as the two paths below
+    if (laminae::iq_rows_down_rows(f.d_type, blob + f.down_off, f.d_row, f.tail_off, (int) f.n_ff, hq, nt,
                                    nt >= mt_min && iq4nl_mt, out, r0, r1,
                                    Arithmetic == NativeArithmetic::Default))
         return;

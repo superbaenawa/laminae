@@ -1,4 +1,4 @@
-// src/laminae/cpu/iq_fast.cpp - Laminae's CPU expert rows for the i-quant weight formats.
+// src/laminae/cpu/iq_rows.cpp - Laminae's CPU expert rows for the i-quant weight formats.
 //
 // Four kernels live here.  Each one stands in for a row the engine would otherwise compute somewhere else and
 // reproduces that row's arithmetic exactly - the same integer lanes, the same fma operands in the same order, the
@@ -11,7 +11,7 @@
 //   IQ2_S gate and up rows, one token.  That grid holds three distinct byte values, so an entry fits in eight
 //   2-bit codes and a gate row's and an up row's 64 groups resolve in the same lookup.
 //
-//   The STRATA_IQ_FAST rows (opt-in).  IQ3_XXS, IQ3_S and IQ2_S with the whole packed grid held in zmm
+//   The STRATA_IQ_REGGRID rows (opt-in).  IQ3_XXS, IQ3_S and IQ2_S with the whole packed grid held in zmm
 //   registers, for one token and for up to four at a time.
 //
 //   IQ4_NL down rows against Q8_0 activations, in 512-bit lanes.
@@ -24,7 +24,7 @@
 // a table builder runs before any dispatch decision, and GCC will happily vectorize a global initializer with zmm
 // moves, which kills an AVX2-only machine before main().  Everything reachable that early carries
 // STRATA_AVX512_SAFE_INIT, which subtracts the AVX-512 features again and forbids inlining.
-#include "strata/laminae/iq_fast.hpp"
+#include "strata/laminae/iq_rows.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -386,7 +386,7 @@ void iq3s_rows_1t(const uint8_t* w, size_t row_stride, int n_embd, const void* a
 
 namespace {
 
-// ======================= STRATA_IQ_FAST: packed grids in registers (opt-in) =======================
+// ======================= STRATA_IQ_REGGRID: packed grids in registers (opt-in) =======================
 //
 // Decoding a 256-weight block of IQ3_XXS (18), IQ3_S (21) or IQ2_S (22) costs eight or sixteen scalar grid
 // lookups a chunk, which MSVC turns into ~90 instructions with spills around them.  The grids are tiny in
@@ -398,7 +398,7 @@ namespace {
 //
 // Magnitudes, sign masks and scales come out bit identical to the default kernels' decode, and the sums below
 // are the default kernels' sums - row_dot for several tokens, row_dot_x (ggml-cpu's order) for one - so these
-// rows are the default rows.  STRATA_IQ_FAST=1 turns them on; off, nothing here is reached.
+// rows are the default rows.  STRATA_IQ_REGGRID=1 turns them on; off, nothing here is reached.
 
 alignas(64) uint16_t pk2_word[1024];                     // IQ2_S: an entry is eight 2-bit codes
 alignas(64) uint8_t pk3x_lo[256], pk3x_hi[256];          // IQ3_XXS: an entry is four 4-bit codes, split by byte
@@ -467,7 +467,7 @@ LAM_OUTLINE bool pk_build() {
 /// Order matters: the environment switch first, then the CPU (cpu_avx512_ok covers F/BW/VL/VNNI/VBMI, the OS
 /// having enabled the zmm state and the ISA cap) and only then the tables, which need AVX-512 to build.
 const bool pk_on = [] {
-    const char* set = std::getenv("STRATA_IQ_FAST");
+    const char* set = std::getenv("STRATA_IQ_REGGRID");
     if (set == nullptr || std::atoi(set) == 0) return false;
     if (!kernels::cpu::cpu_avx512_ok() || !pk_isa_ok()) return false;
     return pk_build();
@@ -1387,11 +1387,11 @@ bool iq4nl512_down_rows(const uint8_t* w, size_t stride, int n_ff, const void* c
 /// call.  The values cannot come out different: `avx512` is itself a function-local `static const` in the
 /// caller's translation unit and every *_1t_supported() caches its probe.  The cost is one guard load a call,
 /// not a row.
-bool iq_fast_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, size_t up_at, size_t tail_off,
+bool iq_rows_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, size_t up_at, size_t tail_off,
                         int n_embd, const void* act, float* out, int beg, int end, int nt, int mt_min,
                         bool avx512, bool arith_default) {
     if (!arith_default || nt != 1 || nt >= mt_min) return false;
-    // STRATA_IQ_FAST=1 (opt-in) takes a lone token of IQ3_XXS / IQ3_S through the register-resident grid in
+    // STRATA_IQ_REGGRID=1 (opt-in) takes a lone token of IQ3_XXS / IQ3_S through the register-resident grid in
     // ggml-cpu's order - the same bits as the kernels below.  IQ2_S is excluded on purpose: its code-plane
     // one-token kernel below runs 1.17x ggml on Zen 4 where the packed-grid row managed 0.94x.
     if (tail_off == 0 && avx512 && iq512_fast_on() && gu_type != 22 &&
@@ -1429,15 +1429,15 @@ bool iq_fast_gu_rows_1t(int gu_type, const uint8_t* blob, size_t row_stride, siz
     return false;
 }
 
-/// The several-token STRATA_IQ_FAST rows, taken ahead of iq512_gu_rows' own switch.
+/// The several-token STRATA_IQ_REGGRID rows, taken ahead of iq512_gu_rows' own switch.
 ///
 /// The decision sits at native_gu_rows_impl's call site rather than inside iq512_gu_rows, where the donor patch
 /// put it.  The engine only reaches iq512_gu_rows from that one place, so the same decision is made at the same
-/// point in the same order; what moving it up gives away is that `STRATA_IQ_FAST=1 native_expert_parity` now
+/// point in the same order; what moving it up gives away is that `STRATA_IQ_REGGRID=1 native_expert_parity` now
 /// times the default kernel on its throughput line instead of this one.  No check is lost: that binary's
 /// accuracy comparison runs iq512_rows, and its bit-for-bit width-invariance check runs native_gu_rows, which
 /// still arrives here.
-bool iq_fast_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
+bool iq_rows_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up_at, int n_embd,
                      const void* const* act, int nt, float* const* out, int beg, int end) {
     if (!iq512_fast_on()) return false;
     switch (type) {
@@ -1452,7 +1452,7 @@ bool iq_fast_gu_rows(int type, const uint8_t* blob, size_t row_stride, size_t up
 /// native_down_rows_impl's AVX-512 IQ4_NL down rows, the same bits as the two paths they stand in front of:
 /// ggml's dot below the multi-token rule, the AVX-2 multi-token rows from it on.  STRATA_NO_IQ4NL512=1 leaves
 /// both in place.
-bool iq_fast_down_rows(int d_type, const uint8_t* w, size_t stride, size_t tail_off, int n_ff,
+bool iq_rows_down_rows(int d_type, const uint8_t* w, size_t stride, size_t tail_off, int n_ff,
                        const void* const* hq, int nt, bool multi, float* const* out, int beg, int end,
                        bool arith_default) {
     static const bool enabled = kernels::cpu::cpu_avx512_ok() && std::getenv("STRATA_NO_IQ4NL512") == nullptr;

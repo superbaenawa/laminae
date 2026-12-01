@@ -9,7 +9,7 @@ stretch of consecutive ones.  Any hit makes the exit status 1.
 
     python3 laminae/copy_scan.py                                     # base from laminae/README.md, upstream only
     python3 laminae/copy_scan.py --source c5=/path/to/Strata-rdna3 --source pr6085=ff583f0bd
-    python3 laminae/copy_scan.py --show iq_fast.cpp                  # print the matching lines of one file
+    python3 laminae/copy_scan.py --show iq_rows.cpp                  # print the matching lines of one file
 
 A source is a directory (read as it is on disk) or a git revision of this repository.  Lines the upstream base
 also has are charged to upstream only, so a C5 or PR count is what that source added, not the upstream code it
