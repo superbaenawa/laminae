@@ -103,7 +103,7 @@ def base_from_readme():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="copy_scan", description=__doc__.partition("\n")[0])
     ap.add_argument("--base", help="upstream base commit (default: the one laminae/README.md names)")
     ap.add_argument("--head", default="HEAD")
     ap.add_argument("--source", action="append", default=[], metavar="NAME=DIR|REV",
@@ -146,5 +146,5 @@ def main():
     return 1 if dirty else 0
 
 
-if __name__ == "__main__":
+if "__main__" == __name__:  # run as a script: the exit status is the verdict
     sys.exit(main())
