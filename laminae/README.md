@@ -12,6 +12,86 @@ one that shows only here is ours, and we may or may not get to it.
 - History: one commit per patch, then the configuration and the layer-wide changes.  "ticket N" in commit
   messages refers to our private tracker; the measurements it holds are summarised here.
 
+## Requirements
+
+| | Needed | Tested |
+|---|---|---|
+| OS | Linux x86-64, bare metal | Ubuntu 26.04.1 LTS, kernel 7.0 |
+| GPU driver | in-kernel amdgpu, access to `/dev/kfd` (`render` group); no ROCm install needed | in-kernel driver, no ROCm installed |
+| GPU | gfx1100, 24 GB | Radeon RX 7900 XTX |
+| CPU | AVX2; AVX-512 (F/BW/VL/VBMI) for the layer's CPU expert kernels | Ryzen 7 8700G (Zen 4, 8 cores / 16 threads) |
+| RAM | 64 GB | 64 GB DDR5 |
+| Disk | ~135 GB free, SSD (model 83.6 GB, pack ~49 GB, drafters and MTP ~1.2 GB) | NVMe |
+| Upstream | Strata Terminal 0.2.22 with the official engine 0.1.69 HIP package (`rx7900`) and control 0.1.69 | same |
+
+The Laminae engine uses the ROCm libraries of the official 0.1.69 HIP engine package where upstream installed it;
+nothing from ROCm is shipped here.  Without AVX-512 the layer's CPU kernels step aside and upstream's paths run
+(that case is not measured).  Only gfx1100 is tested.
+
+## Install
+
+1. Install upstream Strata Terminal and run the IQ3_S model once with `strata launch`, so the model, the pack,
+   the incoai drafter, the MTP vocabulary, engine 0.1.69 and control 0.1.69 are on disk.
+2. Check and unpack the release archive:
+   `sha256sum -c laminae-<tag>-linux-x86_64-gfx1100.tar.gz.sha256 && tar xzf laminae-<tag>-linux-x86_64-gfx1100.tar.gz`
+3. In the unpacked folder: `sh install.sh` (`--dry-run` prints the config it would write; `--port N`; `--from NAME`
+   picks the upstream run config when there are several).  It copies the engine to `~/.local/share/laminae/bin`,
+   a copy of upstream control 0.1.69 plus the three Laminae serve files to `~/.local/share/laminae/control`, the
+   hipBLASLt table, writes `~/.local/state/laminae/config.json` (paths from the upstream run config, values from
+   `laminae.env` and `engine-args.txt`, a new API key) and the systemd user unit `laminae.service`.  The upstream
+   install is not changed.
+4. Stop upstream Strata if it serves on the same port, then `systemctl --user enable --now laminae.service`.
+   OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1`, API key in the config.
+5. Optional: the host setting below, and the san-digital drafter (`sh s5.sh on`, see Drafter).
+
+`sh install.sh --uninstall` stops the service and deletes `~/.local/share/laminae` and the unit; it keeps
+`~/.local/state/laminae` (config, log, key).  A reinstall keeps the API key.
+
+Build from source instead of the release engine (a ROCm / TheRock toolchain is needed only here; we used TheRock
+7.10.0a20251120, the runtime the 0.1.69 package ships):
+
+    cmake -S engine -B build-portable -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_PORTABLE=ON \
+          -DGPU_TARGETS=gfx1100 -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=<rocm> \
+          -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++
+    cmake --build build-portable -j
+    sh laminae/bundle.sh build-portable <tag>
+
+A clean clone built this way gives the same bits as the engine we run (36/36 on the quality set below); the
+portable and `-march=native` builds came out byte-identical.
+
+## Performance
+
+Release benchmark, this machine, 5 rounds with the arm order rotated, paired ratio per round, CI95 over rounds
+(`*` = CI excludes 1.0).  `vm.compaction_proactiveness = 0`.
+
+| | Upstream defaults | Upstream engine + Laminae settings | **Laminae** (release default) | Laminae + san-digital drafter |
+|---|---|---|---|---|
+| Decode, short prompts (tok/s) | 74.9 | 90.5 | **103.3** | 110.2 |
+| Decode after a 14K prompt (tok/s) | 75.5 | 89.2 | **104.4** | 103.6 |
+| TTFT, 14K prompt (s) | 6.60 | 5.60 | **5.64** | 5.50 |
+| Prefill 4K (tok/s) | 1,053 | 1,521 | **1,572** | 1,572 |
+| Prefill 16K (tok/s) | 2,273 | 2,662 | **2,656** | 2,658 |
+| Prefill 32K (tok/s) | 2,711 | 2,970 | **2,970** | 2,967 |
+| Prefill 128K (tok/s) | 3,095 | 3,345 | **3,347** | 3,353 |
+
+- Laminae against upstream defaults: decode short 1.38 [1.35, 1.41]*, after 14K 1.38 [1.35, 1.42]*, TTFT 14K
+  0.85 [0.84, 0.87]*, prefill 16K 1.17 [1.12, 1.22]*, 128K 1.08 [1.07, 1.09]*.
+- Where it comes from: the settings alone (second column) give decode 1.21 [1.16, 1.25]* and all of the prefill
+  gain; the code on top gives decode 1.14 [1.10, 1.19]* (time per decode window -16%, draft time -29%) and
+  leaves prefill within 1% (8K 0.990 [0.982, 0.999]*, the other lengths n.s.).  The san-digital drafter adds 1.07
+  [1.04, 1.10]* on short prompts (more tokens accepted per window) and nothing after 14K.
+- Arms: upstream defaults = official 0.1.69 engine with upstream control's preset "UP 256K" (incoai drafter at
+  its default confidence 0.7, 7493 expert slots).  The other three: `laminae.env`, `engine-args.txt`, incoai at
+  0.5 (9148 slots); the last with the san-digital pack.
+- Decode short: 6 prompts (Korean and English, code and prose), 400 tokens each, temperature 0.  After 14K: one
+  14,280-token prompt, then 300 tokens.  Prefill: cold prompts of N tokens (unique from the first token), 1 output
+  token, rate from the engine log.  TTFT is client-side.
+- Quality against upstream defaults (the quality set under Rules, both sides with fixed draft costs): Laminae mean
+  KL 0.000346, max 0.00323, top-1 36/36; with the san-digital drafter 0.000457 / 0.00334 / 36/36.  Upstream
+  defaults against themselves (a second start, same settings) give 0.000187 / 0.00138, with 9 of 12 greedy answers
+  different: the default path is not deterministic.  The 10 greedy answers where Laminae and upstream defaults
+  differ were read: wording and length only.
+
 ## This directory
 
 | File | What |
@@ -19,6 +99,9 @@ one that shows only here is ours, and we may or may not get to it.
 | `laminae.env` | Engine environment (switches) Laminae runs with |
 | `engine-args.txt` | Engine command line (reference: control builds it from its preset plus `user_args`) |
 | `gfx1100-hipblaslt-100200-laminae.txt` | hipBLASLt tuning table for gfx1100 / hipBLASLt 100200, every row tuned on this card |
+| `install.sh` | Installer (release folder): engine, control copy + Laminae serve files, config, systemd user service |
+| `s5.sh` | Optional drafter switch (see Drafter) |
+| `bundle.sh` | Makes the release archive from a portable build |
 | `copy_scan.py` | Check: no layer line copied from upstream or another source |
 | `license_scan.py` | Check: layer files GPL-3.0-or-later, upstream files untouched MIT |
 | `off_is_upstream.py` | Check: with `STRATA_LAMINAE` off, every upstream file we hook is upstream's |
@@ -97,7 +180,8 @@ downloads) at `--draft-conf 0.5`.
 - `laminae.env`: upstream switches set to the values measured best on this card, plus the layer's switches.
   `STRATA_HIPBLASLT_TUNING` must hold the absolute path of the table file wherever you put it.
 - `engine-args.txt`: the engine argv, written out.  Control builds it from the preset "UP 256K" and the config's
-  `user_args`: `--draft-conf 0.5 --expert-cache 7000 --adapt-swaps 192 --adapt-decay 0.92` in `user_args`, and
+  `user_args`: `--draft-conf 0.5 --conversation-cache-mib 2048 --expert-cache 7000 --adapt-swaps 192 --adapt-decay 0.92`
+  in `user_args`, and
   `--kv-resident 0 --kv-grow --adapt-async 1` in `args` (in place of the preset's `--kv-resident 32768`).
 - Control config: `"idle_unload_s": 600` unloads the model after 10 minutes without requests; with patch 9 the
   card then runtime-suspends.
@@ -108,8 +192,10 @@ Why the settings that are not plain defaults:
 - **hipBLASLt table** (`gfx1100-hipblaslt-100200-laminae.txt`): all 32 rows are our own `tune_hipblaslt` output
   on this card, none copied from the bundled table.  The shape set is the bundled
   `build-hip/tuning/gfx1100-hipblaslt-100200.txt` (26 shapes) plus bf16 N10240 K2560 at T 1024..32768, a prefill
-  GEMM the bundled table lacks (it fell back to hipBLAS at every T).  Against the bundled table: 16K-32K prefill
-  +1.3-1.5%, TTFT 14K -1.1%, decode neutral; KL 0.000414, top-1 36/36 (not bit-identical: another GEMM solution).
+  GEMM the bundled table lacks (it fell back to hipBLAS at every T).  Against the bundled table (n=5): 32K prefill
+  +1.3% [1.011, 1.015], 16K +1.5% n.s. [0.999, 1.030], TTFT 14K -1.1%, decode neutral; KL 0.000414, top-1 36/36
+  (not bit-identical: another GEMM solution).  Measured on the first version of this table (bundled rows + the
+  bf16 rows); the full retune picks the same solution in 31 of 32 rows and is bit-identical to it (36/36).
   Solution IDs are tied to hipBLASLt 100200; after a hipBLASLt change, check the shapes with
   `STRATA_HIPBLASLT_VERBOSE=1` and retune.
 - **`STRATA_PF_F16=2`**: the 128-token pair FP16 WMMA prefill kernel.  Today the same value as the gfx11 default
@@ -132,10 +218,12 @@ Why the settings that are not plain defaults:
   -1.0 point, CPU ms per token +10%.  The elastic K/V gives back 3.09 GiB of pinned RAM (16384 cells in VRAM,
   grown from the expert cache as the context grows: 9148 -> 7685 slots at 254K cells).  Quality: mean KL
   0.000271, max 0.00215, top-1 36/36, diverging greedy answers read (wording only).
-- **`STRATA_GDN_CHUNKED=1`** (upstream gfx11 default: off): cold prefill 32K +5.3% / 64K +7.1% / 128K +6.0%.
-  Cost: KL against the upstream default 0.00012 at 4K, 0.00017 at 16K, but 0.023 at 46K (above the 0.016 that
-  upstream's own comment states).  Turn it off if your prompts run past ~40K and you value those tokens' exactness
-  over prefill speed.
+- **`STRATA_GDN_CHUNKED=0`** (upstream gfx11 default, kept: quality first).  `=1` (chunked GDN prefill) measured
+  against it (n=5): cold prefill 32K +5.3% / 64K +7.1% / 128K +6.0% (CI excludes 1), 16K +6.1% n.s., 1K-8K and
+  decode n.s.  Cost of `=1`: on the 36-position quality set mean KL 0.00042, max 0.0034, top-1 36/36, 9 of 12
+  greedy answers differ; by prompt length KL 0.00012 at 4K, 0.00017 at 16K, 0.001 at 39K, 0.023 at 46K (above the
+  0.016 that upstream's own comment states).  Set `=1` if long-prompt prefill speed matters more to you than the
+  exactness of the output.
 - **`STRATA_ROUTE_TAIL_SKIP=0`**: exact routing (a missed expert routed at rank 7 or lower is still computed).
   Off is the upstream default since engine 0.1.63; written out so an inherited environment cannot turn it on.  On
   an earlier build on this card skip 7 / 8 / 9 gave decode +8.1% / +6.0% / +2.6% at mean KL 0.056 / 0.044 / 0.035
@@ -158,11 +246,15 @@ these and measure.
 
 Default: upstream's DFlash2 pack (incoai), which Strata downloads itself, at `--draft-conf 0.5`.
 
-Optional: the san-digital DFlash2 pack.  On this card, solo decode +4.7% [1.014, 1.081] over the incoai pack;
-long prompts the other way (incoai +1.7%); prefill and TTFT unchanged.  We do not redistribute it; convert it
-yourself:
+Optional: the san-digital DFlash2 pack.  On this card (release benchmark, n=5): solo decode +6.7% [1.035, 1.100]
+over the incoai pack; long prompt (14K) decode, prefill and TTFT n.s.  In a separate run of long tasks (10
+input/output language pairs, 3 rounds) incoai was faster, +1.7%.  We do not redistribute it; convert it
+yourself.  `sh s5.sh on` (in the release folder, after `install.sh`) does the steps below for an installed
+Laminae; `sh s5.sh off` goes back to the incoai pack.  Restart the service after either, and run `s5.sh on` again
+after a reinstall.
 
-- Source: Hugging Face `san-digital/Qwen3.8-Flash-Next-DFlash2`, revision `f2e039a6` (`model.safetensors` sha256
+- Source: Hugging Face `san-digital/Qwen3.8-Flash-Next-DFlash2`, revision `f2e039a694c85db59c1403c1e2c6d3ad8e98e437`
+  (the repository's main branch has moved since; `model.safetensors` sha256
   `a75fee73e46545c71e40808d3de14f8b45d4237763e768aaf4aa78db914f433c`).  License: Qwen Community License 1.0 (with
   Apache-2.0 parts); per its model card, read sections 1 and 2 before any commercial use.
 - Convert with upstream's `terminal/tools/dflash2_pack.py`:
@@ -176,9 +268,21 @@ yourself:
 ## Host settings
 
 - `vm.compaction_proactiveness = 0` (e.g. `/etc/sysctl.d/90-laminae-compaction.conf`).  The kernel's proactive
-  compaction moves pages the GPU has registered, and the driver then pauses the GPU queues (here 0.5-1.6 s, about a
-  minute after the engine starts; the engine holds ~52 GB of a 64 GB machine).  With 0 the pause still happens on most
+  compaction moves pages the GPU has registered, and the driver then pauses the GPU queues (here 1.3-1.6 s, about a
+  minute after the engine starts; the engine holds ~53 GiB of a 64 GB machine).  With 0 the pause still happens on most
   starts but is shorter (0.3-1.1 s).  A request in the first minute after a start can take that much longer.
+
+## Known issues
+
+- GPU pause about a minute after a start (Host settings).
+- Upstream 0.1.69 with `--kv-grow` sometimes fails to bring up the elastic K/V pools at start (here about 6% of
+  starts, also once in the release benchmark's upstream-engine arm).  Laminae waits for the page tables after each
+  VMM grant (patch 13) and retries the same start in control (patch 14); in 67 starts of our own server since then, the retry was never needed.
+- The release engine is tied to the upstream 0.1.69 engine package's libraries and to a copy of control 0.1.69.
+  Upstream updates do not touch the Laminae install, but if the 0.1.69 engine package is removed, Laminae does not
+  start; install it again or move to a Laminae release built on the newer engine.
+- `--expert-cache 7000`, `--conversation-cache-mib 2048` and the prefill CPU share are sized for 24 GB VRAM and
+  64 GB RAM (Configuration).
 
 ## Rules
 
