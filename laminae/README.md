@@ -51,6 +51,7 @@ Build from source instead of the release engine (a ROCm / TheRock toolchain is n
 7.10.0a20251120, the runtime the 0.1.69 package ships):
 
     cmake -S engine -B build-portable -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_PORTABLE=ON \
+          -DSTRATA_LAMINAE=ON \
           -DGPU_TARGETS=gfx1100 -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=<rocm> \
           -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++
     cmake --build build-portable -j
@@ -108,25 +109,25 @@ Release benchmark, this machine, 5 rounds with the arm order rotated, paired rat
 
 ## Patches (in order)
 
-| # | Patch | Switch | Layer file |
+| # | Patch | Switch | Layer file (from the repository root) |
 |---|---|---|---|
-| 1 | Dynamic PCIe-off expert path | `--pcie-frac 0` path | `src/laminae/verify_hooks.cpp` |
+| 1 | Dynamic PCIe-off expert path | `--pcie-frac 0` path | `engine/src/laminae/verify_hooks.cpp` |
 | 2 | ~~HIP include fix in rdna_mmvq.cu~~ (dropped at the 0.1.69 rebase: upstream `0435d6950` has the same fix) | build | - |
-| 3 | One-token CPU expert kernels for the i-quant formats (AVX-512) | `STRATA_IQ_REGGRID=1` | `src/laminae/cpu/iq_rows.cpp` |
-| 4 | IQ2_S one-token CPU kernel, named-register form | (under `STRATA_IQ_REGGRID`) | `src/laminae/cpu/iq_rows.cpp` |
-| 5 | CPU experts' doorbell folded into the batched router launch | `STRATA_ROUTE_PUBLISH=2` | `src/laminae/cuda/route_publish.cu` |
-| 6 | The combine reads the CPU rows in place | `STRATA_COMBINE_CPU=1`, `STRATA_WAIT_FUSE=1` | `src/laminae/cuda/combine_cpu.cu` |
-| 7 | RDNA wavefront-per-row MMVQ for the 32-element formats | `STRATA_RDNA_MMVQ_WAVE=3` | `src/laminae/cuda/wave_mmvq.cu` |
-| 8 | Bitwise parity test for patch 7 | test (`mmvq_wave_parity`) | `src/laminae/tests/wave_mmvq_parity.cpp` |
+| 3 | One-token CPU expert kernels for the i-quant formats (AVX-512) | `STRATA_IQ_REGGRID=1` | `engine/src/laminae/cpu/iq_rows.cpp` |
+| 4 | IQ2_S one-token CPU kernel, named-register form | (under `STRATA_IQ_REGGRID`) | `engine/src/laminae/cpu/iq_rows.cpp` |
+| 5 | CPU experts' doorbell folded into the batched router launch | `STRATA_ROUTE_PUBLISH=2` | `engine/src/laminae/cuda/route_publish.cu` |
+| 6 | The combine reads the CPU rows in place | `STRATA_COMBINE_CPU=1`, `STRATA_WAIT_FUSE=1` | `engine/src/laminae/cuda/combine_cpu.cu` |
+| 7 | RDNA wavefront-per-row MMVQ for the 32-element formats | `STRATA_RDNA_MMVQ_WAVE=3` | `engine/src/laminae/cuda/wave_mmvq.cu` |
+| 8 | Bitwise parity test for patch 7 | test (`mmvq_wave_parity`) | `engine/src/laminae/tests/wave_mmvq_parity.cpp` |
 | 9 | An idle AMD card runtime-suspends while the engine is unloaded | control (with `idle_unload_s`) | `terminal/serve/laminae_idle_power.py` |
-| 10 | The DFlash2 fork stream is created only when the fork runs | (with `STRATA_DF2_PRIO=1`) | `src/laminae/df2_fork.cpp` |
-| 11 | The combine wait is folded in only where a shader can acquire at system scope | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) | `src/laminae/verify_hooks.cpp` |
-| 12 | Launch-shape switches for the decode chain's GEMV kernels | `STRATA_GR_UP_THREADS=1024` (-1.3 to -1.5% of the window's GPU wait). `STRATA_GR_DOWN_RPW=1\|2`, `STRATA_GR_DOWN_THREADS=512`, `STRATA_MMVF_RPB=1\|2` are measuring instruments, not settings: all measured flat or worse; unset, every kernel keeps upstream's shape | `src/laminae/wave_supply.cpp` |
-| 13 | Wait for the page tables after each VMM grant before a kernel touches the chunk | `STRATA_MAP_FENCE` (on by default; `=0` leaves it out, A/B only) | `src/laminae/map_fence.cpp` |
+| 10 | The DFlash2 fork stream is created only when the fork runs | (with `STRATA_DF2_PRIO=1`) | `engine/src/laminae/df2_fork.cpp` |
+| 11 | The combine wait is folded in only where a shader can acquire at system scope | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) | `engine/src/laminae/verify_hooks.cpp` |
+| 12 | Launch-shape switches for the decode chain's GEMV kernels | `STRATA_GR_UP_THREADS=1024` (-1.3 to -1.5% of the window's GPU wait). `STRATA_GR_DOWN_RPW=1\|2`, `STRATA_GR_DOWN_THREADS=512`, `STRATA_MMVF_RPB=1\|2` are measuring instruments, not settings: all measured flat or worse; unset, every kernel keeps upstream's shape | `engine/src/laminae/wave_supply.cpp` |
+| 13 | Wait for the page tables after each VMM grant before a kernel touches the chunk | `STRATA_MAP_FENCE` (on by default; `=0` leaves it out, A/B only) | `engine/src/laminae/map_fence.cpp` |
 | 14 | Retry the same start when the elastic K/V pools fail to come up | control (same argv, `STRATA_START_RETRIES`) | `terminal/serve/laminae_start_retry.py` |
-| 15 | Swap the DFlash2 pack per request (greedy / sampled), in place | `STRATA_DF2_PACK2=<second pack>` (opt-in, off by default) | `src/laminae/df2_pack.cpp` |
-| 16 | Wavefront-parallel combine and router publish | `STRATA_COMBINE_WAVE=1`, `STRATA_ROUTE_DPP=1` | `src/laminae/cuda/combine_cpu.cu`, `src/laminae/cuda/route_publish.cu` |
-| 17 | Two decode variants of the one-token / few-token i-quant rows | `STRATA_IQ2S_PLANES=1`, `STRATA_PK_PERM=1` | `src/laminae/cpu/iq_rows.cpp` |
+| 15 | Swap the DFlash2 pack per request (greedy / sampled), in place | `STRATA_DF2_PACK2=<second pack>` (opt-in, off by default) | `engine/src/laminae/df2_pack.cpp` |
+| 16 | Wavefront-parallel combine and router publish | `STRATA_COMBINE_WAVE=1`, `STRATA_ROUTE_DPP=1` | `engine/src/laminae/cuda/combine_cpu.cu`, `engine/src/laminae/cuda/route_publish.cu` |
+| 17 | Two decode variants of the one-token / few-token i-quant rows | `STRATA_IQ2S_PLANES=1`, `STRATA_PK_PERM=1` | `engine/src/laminae/cpu/iq_rows.cpp` |
 
 Each patch passed the quality check under Rules against the path it replaces; patches 13, 15 (unset), 16 and 17
 were checked bit-identical (first-logit dumps and greedy answers equal). Notes on the larger ones:
@@ -173,7 +174,7 @@ projects that never define `STRATA_LAMINAE`, so they compile the upstream source
 
 ## Configuration
 
-Release default = the configuration measured as "Laminae + incoai" in the release benchmark: `laminae.env`,
+Release default = the configuration in the "Laminae (release default)" column under Performance: `laminae.env`,
 `engine-args.txt`, the hipBLASLt table, and upstream's own DFlash2 drafter (the incoai pack that Strata
 downloads) at `--draft-conf 0.5`.
 
@@ -183,6 +184,7 @@ downloads) at `--draft-conf 0.5`.
   `user_args`: `--draft-conf 0.5 --conversation-cache-mib 2048 --expert-cache 7000 --adapt-swaps 192 --adapt-decay 0.92`
   in `user_args`, and
   `--kv-resident 0 --kv-grow --adapt-async 1` in `args` (in place of the preset's `--kv-resident 32768`).
+  `--expert-cache 7000` is a 7000 MiB budget: 9148 expert slots on this card.
 - Control config: `"idle_unload_s": 600` unloads the model after 10 minutes without requests; with patch 9 the
   card then runtime-suspends.
 - Host: `vm.compaction_proactiveness = 0` (see Host settings).
@@ -262,8 +264,9 @@ after a reinstall.
   - `python -I dflash2_pack.py --convert-selector sd.q4_0.pack sd.q4_0-selq4.pack`
 - Result `sd.q4_0-selq4.pack` sha256 `dc39f76a5a0bda812e590d66523d6ce4c6ad68c79a524db0dd929cd9b6a4397b`; its
   vocabulary index is identical to the incoai pack's.
-- Put `--draft-model <path to sd.q4_0-selq4.pack>` in the control config's `user_args`: control rewrites a
-  `--draft-model` in the preset argv.
+- Put `--draft-model <path to sd.q4_0-selq4.pack>` in the control config's `user_args` (control rewrites a
+  `--draft-model` in the preset argv), and the same path in `args`. `s5.sh` keeps the pack at
+  `~/.local/share/laminae/data/sd.q4_0-selq4.pack` and edits `~/.local/state/laminae/config.json` this way.
 
 ## Host settings
 
@@ -306,7 +309,9 @@ How a change gets in:
   It takes every line the layer adds over the base (new files and hooks), drops comments, bare structural lines
   and lines under 20 characters, and counts per file the lines found verbatim in the base commit and in each
   `--source` (a directory or a git revision); any hit exits 1, `--show <file>` prints them. `pr6085` is upstream
-  PR 6085's head `ff583f0bd`. The hipBLASLt table is tuner output measured here and is not scanned.
+  PR 6085's head `ff583f0bd` (fetch it with `git fetch https://github.com/Niko1221/Strata pull/6085/head`). The C5
+  tree is private: without it, `--source pr6085=ff583f0bd` alone (or no `--source`, for the base commit only)
+  checks everything else. The hipBLASLt table is tuner output measured here and is not scanned.
 - Edits to upstream files stay hooks; Laminae code goes in the layer, behind `STRATA_LAMINAE`.
 - On every engine bump: diff the gfx11 default table and the dispatch order, and profile-check changed switches.
 
