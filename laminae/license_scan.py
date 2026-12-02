@@ -6,7 +6,7 @@
     python3 laminae/license_scan.py            # base from laminae/README.md
     python3 laminae/license_scan.py --base <upstream commit>
 
-Every file HEAD adds over the base (Markdown and COPYING aside) must open, after an optional #! line, with the two header
+Every file HEAD adds over the base (Markdown, images and COPYING aside) must open, after an optional #! line, with the two header
 lines below in its own comment style.  Files the base already has must not gain or lose a Copyright / SPDX
 line (a hook stays under the file's MIT terms).  LICENSE (MIT) must equal the base's, and COPYING must be the
 GPL version 3 text.  Any problem exits 1.
@@ -18,6 +18,7 @@ import subprocess
 from copy_scan import base_from_readme
 
 HEADER = ("Copyright (C) 2026 BaeNAWA", "SPDX-License-Identifier: GPL-3.0-or-later")
+IMAGE_EXT = (".png", ".jpg", ".svg")
 SLASH_EXT = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".hip", ".inc")
 LICENSE_LINE = re.compile(r"^[-+].*\b(Copyright|SPDX-License-Identifier)\b")
 
@@ -44,7 +45,7 @@ def main():
 
     for row in git("diff", "--no-renames", "--name-status", base, opt.head).splitlines():
         status, path = row.split("\t", 1)
-        if status == "A" and not path.endswith(".md") and path != "COPYING":
+        if status == "A" and not path.endswith((".md",) + IMAGE_EXT) and path != "COPYING":
             why = header_problem(path, git("show", f"{opt.head}:{path}"))
             if why:
                 problems.append(f"{path}: {why}")
