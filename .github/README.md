@@ -34,6 +34,7 @@ gate; lossy shortcuts are not taken, whatever they would gain.
 
 Everything else (requirements, install, build, measurements and method, every patch and setting with its
 numbers, known issues): [`laminae/README.md`](../laminae/README.md).
+What I tried and left out, with the numbers: [`laminae/NOT-ADOPTED.md`](../laminae/NOT-ADOPTED.md).
 
 ## License
 

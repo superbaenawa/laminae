@@ -304,6 +304,7 @@ How a change gets in:
   quant types may need them).
 - Lossy shortcuts (routing approximations such as `STRATA_ROUTE_TAIL_SKIP`, skipped experts, lower-precision
   substitutes) are not adopted however large the speedup; every speed number here is taken at full quality.
+  Everything tried and left out, with the deciding numbers: [`NOT-ADOPTED.md`](NOT-ADOPTED.md).
 - Nothing in the layer is transcribed from upstream, from C5 (my earlier private build, where the first ports
   came from) or from a third-party pull request. Where bits must match a donor, the order of arithmetic is kept
   and the text is written anew. `copy_scan.py` checks it:
