@@ -1,4 +1,9 @@
-# Laminae
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/laminae-wordmark-dark.png">
+    <img src="assets/laminae-wordmark-light.png" alt="Laminae" width="420">
+  </picture>
+</p>
 
 Patches and settings on top of [Strata](https://github.com/Niko1221/Strata) for one machine class: an AMD
 Radeon RX 7900 XTX (gfx1100, 24 GB) on bare-metal Linux, running Qwen3.8-Flash-Next GSQ-RCO IQ3_S.
