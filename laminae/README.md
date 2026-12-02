@@ -323,6 +323,7 @@ Two licenses, split by file:
 |---|---|---|
 | Upstream `Niko1221/Strata` files, including the short `#if STRATA_LAMINAE` hooks inside them | MIT (upstream's terms, unchanged) | `LICENSE` |
 | Laminae layer: `engine/src/laminae/`, `engine/include/strata/laminae/`, `engine/cmake/laminae.cmake`, `laminae/`, `terminal/serve/laminae_*.py`, `terminal/serve/test_laminae_*.py` | GPL-3.0-or-later | `COPYING` |
+| The Laminae name and logo (`.github/assets/`) | Not covered by the code licenses; you may use them unmodified to refer to this project | - |
 
 Each layer file opens with `Copyright (C) 2026 BaeNAWA` and `SPDX-License-Identifier: GPL-3.0-or-later`; upstream
 files keep their own headers. BaeNAWA publishes on GitHub as `superbaenawa`. A build with the layer

@@ -39,3 +39,5 @@ numbers, known issues): [`laminae/README.md`](../laminae/README.md).
 
 Upstream files, including the hooks in them: MIT (`LICENSE`, upstream's terms). The Laminae layer:
 GPL-3.0-or-later (`COPYING`). A build with the layer is a combined work under GPL-3.0-or-later.
+The Laminae name and logo (`assets/`) are not covered by the code licenses; you may use them unmodified to
+refer to this project.
