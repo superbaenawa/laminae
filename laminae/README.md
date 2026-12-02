@@ -50,11 +50,14 @@ nothing from ROCm is shipped here. Without AVX-512 the layer's CPU kernels step 
 Build from source instead of the release engine (a ROCm / TheRock toolchain is needed only here; I used TheRock
 7.10.0a20251120, the runtime the 0.1.69 package ships):
 
-    cmake -S engine -B build-portable -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_PORTABLE=ON \
-          -DSTRATA_LAMINAE=ON \
-          -DGPU_TARGETS=gfx1100 -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=<rocm> \
-          -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++
-    cmake --build build-portable -j
+    R=<rocm>
+    cmake -S engine -B build-portable -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DSTRATA_ENABLE_HIP=ON -DSTRATA_PORTABLE=ON -DSTRATA_LAMINAE=ON \
+          -DGPU_TARGETS=gfx1100 -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+          -DHIP_PLATFORM=amd -DCMAKE_HIP_PLATFORM=amd -DCMAKE_PREFIX_PATH=$R \
+          -DCMAKE_HIP_COMPILER=$R/llvm/bin/clang++ \
+          "-DCMAKE_HIP_FLAGS=--rocm-path=$R --rocm-device-lib-path=$R/lib/llvm/amdgcn/bitcode"
+    cmake --build build-portable --target strata
     sh laminae/bundle.sh build-portable <tag>
 
 A clean clone built this way gives the same bits as the engine I run (36/36 on the quality set below); the
