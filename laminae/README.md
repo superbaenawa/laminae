@@ -108,6 +108,7 @@ Release benchmark, this machine, 5 rounds with the arm order rotated, paired rat
 | `bundle.sh` | Makes the release archive from a portable build |
 | `copy_scan.py` | Check: no layer line copied from upstream or another source |
 | `license_scan.py` | Check: layer files GPL-3.0-or-later, upstream files untouched MIT |
+| `NOT-ADOPTED.md` | What I tried and left out, with the deciding numbers |
 | `off_is_upstream.py` | Check: with `STRATA_LAMINAE` off, every upstream file the layer hooks is upstream's |
 
 ## Patches (in order)
