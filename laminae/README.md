@@ -317,7 +317,7 @@ How a change gets in:
 
 ## License
 
-Two licenses, split by file:
+Licenses, split by file:
 
 | Files | License | Text |
 |---|---|---|
