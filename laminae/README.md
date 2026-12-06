@@ -296,9 +296,14 @@ after a reinstall.
 How a change gets in:
 
 - Quality first, then speed. A change is adopted only if it is bit-identical to the path it replaces, or (for
-  bit-changing settings) passes this quality set: 12 requests with the speculative draft costs fixed, first-token
-  logits at 36 positions, mean KL <= 0.001 and max KL <= 0.01, top-1 36/36, and every greedy answer (512 tokens,
-  compared on the answer, all ending with finish_reason "stop") that differs read in full.
+  bit-changing settings) passes the quality sets against the same build with only that change removed, with the
+  speculative draft costs fixed: first-token logits at 36 positions (mean KL <= 0.001, max KL <= 0.01, top-1
+  36/36), and for greedy answers:
+  - from 2026-12-04, a 69-item greedy answer set run in file order in one fresh process, where no answer the
+    reference gets right may turn wrong and every answer that differs is judged blind (none may be wrong, off
+    topic or carry a false statement);
+  - before that (including everything in v1.0.0), 12 greedy answers (512 tokens, compared on the answer, all ending with
+    finish_reason "stop"), every one that differed read in full.
 - A speed gain counts only when its paired-ratio CI95 excludes 1.0 and its cost (VRAM, RAM, maintenance) is
   stated. Bit-identical switches with no measured loss stay on without a significant gain (other models and
   quant types may need them).
