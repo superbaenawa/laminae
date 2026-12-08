@@ -109,6 +109,7 @@ Release benchmark, this machine, 5 rounds with the arm order rotated, paired rat
 | `copy_scan.py` | Check: no layer line copied from upstream or another source |
 | `license_scan.py` | Check: layer files GPL-3.0-or-later, upstream files untouched MIT |
 | `NOT-ADOPTED.md` | What I tried and left out, with the deciding numbers |
+| `map-fence.md` | Why patch 13 is needed and why it closes the gap by order: driver path, traces, measurements |
 | `off_is_upstream.py` | Check: with `STRATA_LAMINAE` off, every upstream file the layer hooks is upstream's |
 
 ## Patches (in order)
@@ -127,7 +128,7 @@ Release benchmark, this machine, 5 rounds with the arm order rotated, paired rat
 | 10 | The DFlash2 fork stream is created only when the fork runs | (with `STRATA_DF2_PRIO=1`) | `engine/src/laminae/df2_fork.cpp` |
 | 11 | The combine wait is folded in only where a shader can acquire at system scope | `STRATA_WAIT_FUSE` (`=1`: gfx12 only, gfx1100 keeps the separate wait launch; `=2`: forced, A/B only) | `engine/src/laminae/verify_hooks.cpp` |
 | 12 | Launch-shape switches for the decode chain's GEMV kernels | `STRATA_GR_UP_THREADS=1024` (-1.3 to -1.5% of the window's GPU wait). `STRATA_GR_DOWN_RPW=1\|2`, `STRATA_GR_DOWN_THREADS=512`, `STRATA_MMVF_RPB=1\|2` are measuring instruments, not settings: all measured flat or worse; unset, every kernel keeps upstream's shape | `engine/src/laminae/wave_supply.cpp` |
-| 13 | Wait for the page tables after each VMM grant before a kernel touches the chunk | `STRATA_MAP_FENCE` (on by default; `=0` leaves it out, A/B only) | `engine/src/laminae/map_fence.cpp` |
+| 13 | After each VMM grant, have the driver invalidate the GPU's page-table caches before a kernel touches the chunk | `STRATA_MAP_FENCE` (on by default; `=0` leaves it out, A/B only) | `engine/src/laminae/map_fence.cpp` (notes: `map-fence.md`) |
 | 14 | Retry the same start when the elastic K/V pools fail to come up | control (same argv, `STRATA_START_RETRIES`) | `terminal/serve/laminae_start_retry.py` |
 | 15 | Swap the DFlash2 pack per request (greedy / sampled), in place | `STRATA_DF2_PACK2=<second pack>` (opt-in, off by default) | `engine/src/laminae/df2_pack.cpp` |
 | 16 | Wavefront-parallel combine and router publish | `STRATA_COMBINE_WAVE=1`, `STRATA_ROUTE_DPP=1` | `engine/src/laminae/cuda/combine_cpu.cu`, `engine/src/laminae/cuda/route_publish.cu` |
@@ -283,8 +284,8 @@ after a reinstall.
 
 - GPU pause about a minute after a start (Host settings).
 - Upstream 0.1.69 with `--kv-grow` sometimes fails to bring up the elastic K/V pools at start (here about 6% of
-  starts, also once in the release benchmark's upstream-engine arm). Laminae waits for the page tables after each
-  VMM grant (patch 13) and retries the same start in control (patch 14); in 67 starts of my own server since then, the retry was never needed.
+  starts, also once in the release benchmark's upstream-engine arm). Laminae has the driver invalidate the GPU's
+  page-table caches after each VMM grant (patch 13) and retries the same start in control (patch 14); in 67 starts of my own server since then, the retry was never needed.
 - The release engine is tied to the upstream 0.1.69 engine package's libraries and to a copy of control 0.1.69.
   Upstream updates do not touch the Laminae install, but if the 0.1.69 engine package is removed, Laminae does not
   start; install it again or move to a Laminae release built on the newer engine.
