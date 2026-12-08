@@ -8,7 +8,7 @@ sources, the measurements and the history are here. "#N" is a ticket in my priva
 With `--kv-grow`, a start sometimes fails while the elastic K/V pools come up. The shader that fills a freshly
 granted 2 MiB chunk takes a GPU page fault (`[gfxhub] page fault ... UTCL2 client TCP, PERMISSION_FAULTS 0x5,
 MAPPING_ERROR 0x0, RW 0x1`), and everything after it fails with the sticky `hipErrorIllegalAddress`. On the
-production argv it is the 11th of 12 pools, the V-scale array (grant upstream 109 of 120 in start order); the error only
+production argv it is the 11th of 12 pools, the V-scale array (grant 109 of 120 in start order); the error only
 surfaces at the 12th reservation because the tail of the pool setup drops two return codes.
 
 ## Mechanism (ticket 92)
@@ -43,17 +43,17 @@ ftrace, 20 starts of the 0.2.28 engine with `STRATA_MAP_FENCE=0`, production arg
 
 | What | Result |
 |---|---|
-| Grant upstream 109 followed by a TLB fence creation on the same thread | 19/20 |
-| 4 KiB page-table updates over upstream 109's 2 MiB before the grant | 19/20 (93-123 updates) |
+| Grant 109 followed by a TLB fence creation on the same thread | 19/20 |
+| 4 KiB page-table updates over grant 109's 2 MiB before the grant | 19/20 (93-123 updates) |
 | Grants that created a TLB fence (of 120) | 7 in 17 starts, 6 in 1, 8 in the start below |
 | Fence creation to end of the invalidate work item | 88-99 us (13 starts), 361-389 us (6 starts) |
 | Start outcome | 20 pass, 0 fail (no trace of a failing start) |
 
-The 20th start had the whole pool block placed 64 MiB away. There upstream 109 had no earlier 4 KiB history and no TLB
+The 20th start had the whole pool block placed 64 MiB away. There grant 109 had no earlier 4 KiB history and no TLB
 fence, and the fences moved to other grants: the fence follows the VA's history, not the pool position.
 
 Which fenced grant faults: the observed rule is "a single-chunk grant whose immediately preceding fill walked the
-same 64 B line of the page directory". In the usual layout it picks upstream 109 only. In the moved layout it picks ticket 69,
+same 64 B line of the page directory". In the usual layout it picks grant 109 only. In the moved layout it picks grant 69,
 at VA `0x7ffc77e00000`, which is the address of three faults ticket 55 saw and set aside as "not a K/V chunk" (that
 those three starts had the moved layout is inferred from the address alone).
 
@@ -78,8 +78,8 @@ fence 0/150 (ticket 92).
 - That the GPU's L2 caches page-directory entries per 64 B line, neighbours included, so that the preceding fill
   leaves the stale entry for the next chunk in cache. It explains why only one of the fenced grants faults, but no
   public source or document confirms it.
-- Why a stale entry is used in only a fraction of the starts where upstream 109 is fenced.
-- The link "fenced upstream 109 grant, then fault" was not seen in one run: the 20 traced starts all passed.
+- Why a stale entry is used in only a fraction of the starts where grant 109 is fenced.
+- The link "fenced grant 109, then fault" was not seen in one run: the 20 traced starts all passed.
 - Why a 100 us spin did not help when the traced invalidate often took 88-99 us.
 
 ## Earlier reading (ticket 55), now superseded
