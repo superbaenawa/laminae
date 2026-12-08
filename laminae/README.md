@@ -300,9 +300,10 @@ How a change gets in:
   bit-changing settings) passes the quality sets against the same build with only that change removed, with the
   speculative draft costs fixed: first-token logits at 36 positions (mean KL <= 0.001, max KL <= 0.01, top-1
   36/36), and for greedy answers:
-  - from 2026-12-04, a 69-item greedy answer set run in file order in one fresh process, where no answer the
-    reference gets right may turn wrong and every answer that differs is judged blind (none may be wrong, off
-    topic or carry a false statement);
+  - from 2026-12-04, an internal 69-item greedy answer set (8 categories, 66 judged automatically; not published,
+    sha256 `7468cf0b44bbd2c1a3845350367102a71314701223f61ec9db17ac3e17565424`) run in file order in one fresh
+    process, where no answer the reference gets right may turn wrong and every answer that differs is judged
+    blind (none may be wrong, off topic or carry a false statement);
   - before that (including everything in v1.0.0), 12 greedy answers (512 tokens, compared on the answer, all ending with
     finish_reason "stop"), every one that differed read in full.
 - A speed gain counts only when its paired-ratio CI95 excludes 1.0 and its cost (VRAM, RAM, maintenance) is
